@@ -189,7 +189,9 @@ jobs:
         if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
           NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
-        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+        run: |
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if ($h) { s/^version = .*/version = "$v"/; $h = 0 } $h = 1 if /^name = "funes"$/' Cargo.lock
 
       - name: Build
         run: cargo build --locked --profile ${PROFILE} --target ${{ matrix.target }}
@@ -258,7 +260,9 @@ jobs:
         if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
           NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
-        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+        run: |
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if ($h) { s/^version = .*/version = "$v"/; $h = 0 } $h = 1 if /^name = "funes"$/' Cargo.lock
 
       - name: Build
         run: cargo build --locked --profile ${PROFILE} --target aarch64-apple-darwin
@@ -315,7 +319,9 @@ jobs:
         if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
           NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
-        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+        run: |
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
+          perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if ($h) { s/^version = .*/version = "$v"/; $h = 0 } $h = 1 if /^name = "funes"$/' Cargo.lock
 
       # The C runtime linked in, since Windows ships the UCRT but not VCRUNTIME140.dll.
       - name: Build
