@@ -17,8 +17,7 @@ permissions: {}
 jobs:
   integrations:
     name: Integration bundles (latest main)
-    runs-on:
-      group: aws-general-8-plus
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
