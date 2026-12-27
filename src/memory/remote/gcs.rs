@@ -156,7 +156,9 @@ impl FileFetcher for GcsFetcher {
 fn is_lance_conflict(err: &LanceError) -> bool {
     matches!(
         err,
-        LanceError::CommitConflict { .. } | LanceError::RetryableCommitConflict { .. }
+        LanceError::CommitConflict { .. }
+            | LanceError::RetryableCommitConflict { .. }
+            | LanceError::TooMuchWriteContention { .. }
     )
 }
 
@@ -503,6 +505,31 @@ mod tests {
         assert!(matches!(appended, Appended::Committed { .. }));
         let ds = dataset::open(uri, HashMap::new()).await.unwrap();
         assert_eq!(dataset::count_rows(&ds, None).await.unwrap(), 1);
+    }
+
+    #[test]
+    fn lance_conflict_detection_handles_direct_and_wrapped_errors() {
+        let conflict = LanceError::commit_conflict_source(3, Box::new(std::io::Error::other("cas")));
+        let retryable = LanceError::retryable_commit_conflict_source(4, Box::new(std::io::Error::other("cas")));
+        let contention = LanceError::too_much_write_contention("busy");
+        let not_found =
+            LanceError::dataset_not_found("gs://b/chunks.lance", Box::new(std::io::Error::other("missing")));
+
+        assert!(is_lance_conflict(&conflict));
+        assert!(is_lance_conflict(&retryable));
+        assert!(is_lance_conflict(&contention));
+        assert!(!is_lance_conflict(&not_found));
+
+        let wrapped_conflict = anyhow::Error::new(conflict).context("outer layer");
+        let wrapped_retryable = anyhow::Error::new(retryable).context("outer layer");
+        let wrapped_contention = anyhow::Error::new(contention).context("outer layer");
+        let wrapped_other = anyhow::Error::new(not_found).context("outer layer");
+
+        assert!(is_conflict_anyhow(&wrapped_conflict));
+        assert!(is_conflict_anyhow(&wrapped_retryable));
+        assert!(is_conflict_anyhow(&wrapped_contention));
+        assert!(!is_conflict_anyhow(&wrapped_other));
+        assert!(!is_conflict_anyhow(&anyhow!("unrelated error")));
     }
 
     #[tokio::test]

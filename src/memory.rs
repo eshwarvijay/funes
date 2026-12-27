@@ -82,6 +82,7 @@ impl Memory {
     }
 
     fn parse_direct(spec: &str) -> Self {
+        let spec = spec.trim();
         if spec == "local" {
             Memory::local()
         } else if gcs::is_gcs_uri(spec) {
@@ -559,13 +560,17 @@ mod tests {
             Memory::Remote { uri } => assert_eq!(uri, "hf://datasets/acme/kb"),
             _ => panic!("expected remote from shorthand"),
         }
-        // gs:// URI parses as a GCS remote with trailing slashes normalized
-        match Memory::parse("gs://acme-team-bucket/funes/backend/") {
+        // gs:// URI parses as a GCS remote with whitespace and trailing slashes normalized
+        match Memory::parse("  gs://acme-team-bucket/funes/backend/  ") {
             Memory::Remote { uri } => {
                 assert_eq!(uri, "gs://acme-team-bucket/funes/backend");
                 assert_eq!(Memory::parse(&uri).remote_backend(), Some(RemoteBackend::Gcs));
             }
             _ => panic!("expected GCS remote"),
+        }
+        match Memory::parse_direct("  gs://acme-team-bucket/funes/  ") {
+            Memory::Remote { uri } => assert_eq!(uri, "gs://acme-team-bucket/funes"),
+            _ => panic!("expected GCS remote from untrimmed direct spec"),
         }
         let gcs_mem = Memory::parse("gs://acme-team-bucket/mem");
         assert!(gcs_mem

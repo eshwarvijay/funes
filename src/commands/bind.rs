@@ -8,6 +8,7 @@ use super::index;
 use super::push;
 use crate::agents::registry;
 use crate::config::Config;
+use crate::gcs;
 use crate::hub;
 use crate::inference::EmbeddingModel;
 use crate::memory::dataset;
@@ -38,18 +39,24 @@ pub(crate) async fn resolve_named(spec: &str) -> Result<Option<Resolved>> {
     match spec.trim() {
         "local" => Ok(None),
         spec => {
-            let effective = cfg.resolve_alias(spec).unwrap_or(spec);
+            let effective = cfg.resolve_alias(spec).unwrap_or(spec).trim();
+            let normalized = if gcs::is_gcs_uri(effective) {
+                let (bucket, prefix) = gcs::parse_gcs(effective)?;
+                gcs::format_gcs(&bucket, &prefix)
+            } else {
+                effective.to_string()
+            };
             // An absolute path stays a memory, for the tests. A bare word is a mistyped name, or an
             // agent's id.
-            if matches!(Memory::parse(effective), Memory::Local { path } if !path.is_absolute()) {
+            if matches!(Memory::parse(&normalized), Memory::Local { path } if !path.is_absolute()) {
                 bail!(
                     "{spec:?} is not a memory — name one as `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, \
                      an `hf://…` URI, or a `[remotes]` alias in `~/.funes/config.toml`"
                 );
             }
             Ok(Some(Resolved {
-                memory: effective.to_string(),
-                created: ensure_remote_exists(effective).await?,
+                created: ensure_remote_exists(&normalized).await?,
+                memory: normalized,
             }))
         }
     }

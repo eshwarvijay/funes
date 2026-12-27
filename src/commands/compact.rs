@@ -15,20 +15,25 @@ pub async fn run(target: Memory) -> Result<String> {
     let backend = target.remote_backend();
     compact(target).await.map_err(|e| {
         if remote::is_read_only(&e) {
-            match backend {
-                Some(RemoteBackend::Gcs) => anyhow!(
-                    "{label} is read-only for your GCP credentials — compacting it needs write \
-                     access (`roles/storage.objectUser`)"
-                ),
-                _ => anyhow!(
-                    "{label} is read-only for your token — compacting it needs write access \
-                     (check your HF token)"
-                ),
-            }
+            read_only_error(&label, backend)
         } else {
             e
         }
     })
+}
+
+/// The error for credentials the remote lets read `label` but not compact (write).
+pub(crate) fn read_only_error(label: &str, backend: Option<RemoteBackend>) -> anyhow::Error {
+    match backend {
+        Some(RemoteBackend::Gcs) => anyhow!(
+            "{label} is read-only for your GCP credentials — compacting it needs write \
+             access (`roles/storage.objectUser`)"
+        ),
+        _ => anyhow!(
+            "{label} is read-only for your token — compacting it needs write access \
+             (check your HF token)"
+        ),
+    }
 }
 
 async fn compact(target: Memory) -> Result<String> {
@@ -98,4 +103,17 @@ pub(crate) async fn compact_local(ds: &mut Dataset) -> Result<()> {
         Err(e) => eprintln!("note: version cleanup skipped — {e}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_error_gives_backend_specific_guidance() {
+        let gcs = read_only_error("gs://readonly-bucket/mem", Some(RemoteBackend::Gcs)).to_string();
+        assert!(gcs.contains("roles/storage.objectUser") && gcs.contains("GCP"), "{gcs}");
+        let hf = read_only_error("hf://datasets/acme/kb", Some(RemoteBackend::HuggingFace)).to_string();
+        assert!(hf.contains("HF token") && !hf.contains("GCP"), "{hf}");
+    }
 }

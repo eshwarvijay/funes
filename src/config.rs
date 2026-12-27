@@ -124,8 +124,11 @@ impl Config {
         }
         if let Some(ep) = &self.gcs.endpoint {
             let trimmed = ep.trim();
-            if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-                bail!("`gcs.endpoint` must start with `http://` or `https://`, got {trimmed:?}");
+            let rest = trimmed
+                .strip_prefix("http://")
+                .or_else(|| trimmed.strip_prefix("https://"));
+            if rest.is_none_or(|r| r.trim_start_matches('/').is_empty()) {
+                bail!("`gcs.endpoint` must be an `http://` or `https://` URL, got {trimmed:?}");
             }
         }
         Ok(())
@@ -158,20 +161,22 @@ impl Config {
     pub fn resolve_alias<'a>(&'a self, spec: &str) -> Option<&'a str> {
         let trimmed = spec.trim();
         is_alias_name(trimmed)
-            .then(|| self.remotes.get(trimmed).map(String::as_str))
+            .then(|| self.remotes.get(trimmed).map(|s| s.trim()))
             .flatten()
     }
 }
 
-/// Resolve `spec` through `$FUNES_HOME/config.toml`'s `[remotes]` map, returning the target URI
-/// when `spec` is a configured alias. Returns `None` if absent or if the config cannot be loaded
-/// (callers that need strict config validation call [`Config::load`] explicitly).
+/// Resolve `spec` through `$FUNES_HOME/config.toml`'s `[remotes]` map, returning the trimmed target
+/// URI when `spec` is a configured alias. Returns `None` if absent or if the config cannot be
+/// loaded (callers that need strict config validation call [`Config::load`] explicitly).
 pub fn resolve_alias(spec: &str) -> Option<String> {
     let trimmed = spec.trim();
     if !is_alias_name(trimmed) {
         return None;
     }
-    Config::load().ok().and_then(|cfg| cfg.remotes.get(trimmed).cloned())
+    Config::load()
+        .ok()
+        .and_then(|cfg| cfg.remotes.get(trimmed).map(|s| s.trim().to_string()))
 }
 
 /// Starter template written by `funes config init`.
@@ -275,5 +280,18 @@ mod tests {
         std::fs::write(&path, "[gcs]\nendpoint = 'ftp://example.com'\n").unwrap();
         let err = Config::load_at(&path).unwrap_err();
         assert!(format!("{err:#}").contains("http://"), "{err:#}");
+
+        std::fs::write(&path, "[gcs]\nendpoint = 'http://'\n").unwrap();
+        assert!(Config::load_at(&path).is_err());
+    }
+
+    #[test]
+    fn alias_resolution_trims_surrounding_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[remotes]\nteam = '  gs://acme-bucket/mem/  '\n").unwrap();
+        let cfg = Config::load_at(&path).unwrap();
+        assert_eq!(cfg.resolve_alias("team"), Some("gs://acme-bucket/mem/"));
+        assert_eq!(cfg.resolve_alias(" team "), Some("gs://acme-bucket/mem/"));
     }
 }

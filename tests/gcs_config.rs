@@ -1,17 +1,22 @@
 //! End-to-end tests for local `$FUNES_HOME/config.toml` management (`funes config`) and GCS
-//! (`gs://`) remote probing, error classification, and alias resolution.
+//! (`gs://`) remote probing, error classification, alias resolution, local HTTP GCS XML-API
+//! round-trip (first publish, cached recall, conditional-put CAS conflict retry, compaction,
+//! read-only 403 refusal, and fail-closed TruffleHog gate).
 //!
-//! Includes a gated live/emulator round-trip test (`gcs_push_recall_and_compact_round_trip`) that
-//! runs whenever `FUNES_TEST_GCS_URI` is set (e.g. `gs://test-bucket/funes` against
+//! Also includes a gated live/emulator round-trip test (`gcs_push_recall_and_compact_round_trip`)
+//! that runs whenever `FUNES_TEST_GCS_URI` is set (e.g. `gs://test-bucket/funes` against
 //! `STORAGE_EMULATOR_HOST=127.0.0.1:4443` or a real private GCS bucket).
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn funes_cmd(funes_home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
@@ -26,6 +31,12 @@ fn funes_cmd(funes_home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Ou
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("all_proxy")
+        .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+        .env_remove("GOOGLE_SERVICE_ACCOUNT")
+        .env_remove("GOOGLE_SERVICE_ACCOUNT_PATH")
+        .env_remove("GOOGLE_SERVICE_ACCOUNT_KEY")
+        .env_remove("GOOGLE_STORAGE_TOKEN")
+        .env_remove("GOOGLE_BEARER_TOKEN")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .env("no_proxy", "127.0.0.1,localhost");
     for (k, v) in extra_env {
@@ -50,6 +61,385 @@ fn gcs_stub(status_line: &'static str, body: &'static str) -> String {
         }
     });
     format!("http://{addr}")
+}
+
+type ObjectMap = Arc<Mutex<BTreeMap<String, (u64, Vec<u8>)>>>;
+
+/// Minimal in-process GCS XML-API server implementing the exact `object_store::gcp` wire protocol
+/// (`GET ?list-type=2`, `GET`/`HEAD` with byte ranges, `PUT` with `x-goog-if-generation-match: 0`,
+/// and `DELETE`), with toggles for read-only 403 refusals and conditional-put 412 conflict injection.
+struct FakeGcs {
+    addr: String,
+    objects: ObjectMap,
+    read_only: Arc<AtomicBool>,
+    conflict_next_manifest_put: Arc<AtomicBool>,
+    conflicts_injected: Arc<AtomicUsize>,
+}
+
+impl FakeGcs {
+    fn start(bucket: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let objects: ObjectMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let read_only = Arc::new(AtomicBool::new(false));
+        let conflict_next_manifest_put = Arc::new(AtomicBool::new(false));
+        let conflicts_injected = Arc::new(AtomicUsize::new(0));
+        let gen_counter = Arc::new(AtomicU64::new(1));
+
+        let bucket_name = bucket.to_string();
+        let objects_srv = objects.clone();
+        let ro_srv = read_only.clone();
+        let conflict_srv = conflict_next_manifest_put.clone();
+        let injected_srv = conflicts_injected.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let bucket_name = bucket_name.clone();
+                let objects = objects_srv.clone();
+                let ro = ro_srv.clone();
+                let conflict = conflict_srv.clone();
+                let injected = injected_srv.clone();
+                let gen_counter = gen_counter.clone();
+                std::thread::spawn(move || {
+                    handle_gcs_conn(stream, &bucket_name, &objects, &ro, &conflict, &injected, &gen_counter);
+                });
+            }
+        });
+
+        Self {
+            addr,
+            objects,
+            read_only,
+            conflict_next_manifest_put,
+            conflicts_injected,
+        }
+    }
+
+    fn set_read_only(&self, ro: bool) {
+        self.read_only.store(ro, Ordering::SeqCst);
+    }
+
+    fn inject_manifest_conflict_once(&self) {
+        self.conflict_next_manifest_put.store(true, Ordering::SeqCst);
+    }
+
+    fn conflicts_injected(&self) -> usize {
+        self.conflicts_injected.load(Ordering::SeqCst)
+    }
+
+    fn keys(&self) -> Vec<String> {
+        self.objects.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn write_http(stream: &mut std::net::TcpStream, status: &str, headers: &[(&str, String)], body: &[u8]) {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn handle_gcs_conn(
+    stream: std::net::TcpStream,
+    expected_bucket: &str,
+    objects: &Mutex<BTreeMap<String, (u64, Vec<u8>)>>,
+    read_only: &AtomicBool,
+    conflict_next_manifest_put: &AtomicBool,
+    conflicts_injected: &AtomicUsize,
+    gen_counter: &AtomicU64,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    if headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        let _ = reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        let _ = reader.get_mut().flush();
+    }
+
+    let content_len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+
+    let mut stream = reader.into_inner();
+    let (raw_path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
+    let path_trimmed = raw_path.trim_start_matches('/');
+    let (bucket, raw_key) = path_trimmed.split_once('/').unwrap_or((path_trimmed, ""));
+    let bucket = percent_decode(bucket);
+    if bucket != expected_bucket {
+        write_http(
+            &mut stream,
+            "404 Not Found",
+            &[("Content-Type", "application/json".into())],
+            br#"{"error":{"code":404,"message":"The specified bucket does not exist."}}"#,
+        );
+        return;
+    }
+
+    let query: BTreeMap<String, String> = raw_query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(p), String::new()),
+        })
+        .collect();
+
+    // Bucket listing: GET /{bucket}?list-type=2
+    if method == "GET" && raw_key.is_empty() && query.contains_key("list-type") {
+        let prefix = query.get("prefix").map(String::as_str).unwrap_or("");
+        let delimiter = query.get("delimiter").map(String::as_str).filter(|s| !s.is_empty());
+        let start_after = query.get("start-after").map(String::as_str);
+
+        let guard = objects.lock().unwrap();
+        let mut contents = String::new();
+        let mut common_prefixes = BTreeSet::new();
+        for (k, (gen, data)) in guard.iter() {
+            if !k.starts_with(prefix) {
+                continue;
+            }
+            if let Some(after) = start_after {
+                if k.as_str() <= after {
+                    continue;
+                }
+            }
+            if let Some(delim) = delimiter {
+                let rest = &k[prefix.len()..];
+                if let Some(pos) = rest.find(delim) {
+                    common_prefixes.insert(format!("{}{}", prefix, &rest[..pos + delim.len()]));
+                    continue;
+                }
+            }
+            contents.push_str(&format!(
+                "<Contents><Key>{}</Key><LastModified>2026-12-27T00:00:00.000Z</LastModified><ETag>\"{}\"</ETag><Size>{}</Size></Contents>",
+                xml_escape(k),
+                gen,
+                data.len()
+            ));
+        }
+        let mut prefixes_xml = String::new();
+        for cp in common_prefixes {
+            prefixes_xml.push_str(&format!(
+                "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                xml_escape(&cp)
+            ));
+        }
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://doc.s3.amazonaws.com/2006-03-01"><Name>{}</Name><Prefix>{}</Prefix><IsTruncated>false</IsTruncated>{contents}{prefixes_xml}</ListBucketResult>"#,
+            xml_escape(&bucket),
+            xml_escape(prefix)
+        );
+        write_http(
+            &mut stream,
+            "200 OK",
+            &[("Content-Type", "application/xml".into())],
+            xml.as_bytes(),
+        );
+        return;
+    }
+
+    let key = percent_decode(raw_key);
+    match method.as_str() {
+        "GET" | "HEAD" => {
+            let guard = objects.lock().unwrap();
+            let Some((gen, data)) = guard.get(&key) else {
+                write_http(
+                    &mut stream,
+                    "404 Not Found",
+                    &[("Content-Type", "application/xml".into())],
+                    b"<Error><Code>NoSuchKey</Code></Error>",
+                );
+                return;
+            };
+            let total = data.len();
+            let base_headers = vec![
+                ("ETag", format!("\"{gen}\"")),
+                ("Last-Modified", "Sun, 27 Dec 2026 00:00:00 GMT".into()),
+                ("x-goog-generation", gen.to_string()),
+                ("Accept-Ranges", "bytes".into()),
+            ];
+            if method == "HEAD" {
+                let mut head = "HTTP/1.1 200 OK\r\n".to_string();
+                for (k, v) in base_headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str(&format!("Content-Length: {total}\r\nConnection: close\r\n\r\n"));
+                let _ = stream.write_all(head.as_bytes());
+                return;
+            }
+            if let Some(range_hdr) = headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
+                let (s_str, e_str) = range_hdr.split_once('-').unwrap_or((range_hdr, ""));
+                let (start, end_incl) = if s_str.is_empty() {
+                    let suffix: usize = e_str.parse().unwrap_or(0);
+                    (total.saturating_sub(suffix), total.saturating_sub(1))
+                } else {
+                    let start: usize = s_str.parse().unwrap_or(0);
+                    let end = if e_str.is_empty() {
+                        total.saturating_sub(1)
+                    } else {
+                        e_str
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1))
+                    };
+                    (start, end)
+                };
+                if start >= total || start > end_incl {
+                    write_http(&mut stream, "416 Range Not Satisfiable", &[], b"");
+                    return;
+                }
+                let slice = &data[start..=end_incl];
+                let mut hdrs = base_headers;
+                hdrs.push(("Content-Range", format!("bytes {start}-{end_incl}/{total}")));
+                write_http(&mut stream, "206 Partial Content", &hdrs, slice);
+            } else {
+                write_http(&mut stream, "200 OK", &base_headers, data);
+            }
+        }
+        "PUT" => {
+            if read_only.load(Ordering::SeqCst) {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    &[("Content-Type", "application/json".into())],
+                    br#"{"error":{"code":403,"message":"Caller does not have storage.objects.create access."}}"#,
+                );
+                return;
+            }
+            let mut guard = objects.lock().unwrap();
+            let if_gen = headers.get("x-goog-if-generation-match").map(String::as_str);
+            if if_gen == Some("0")
+                && key.ends_with(".manifest")
+                && conflict_next_manifest_put.swap(false, Ordering::SeqCst)
+            {
+                // Simulate a concurrent writer landing this manifest version first, forcing a 412 CAS
+                // precondition failure and verifying Lance/funes's CommitConflict retry path.
+                conflicts_injected.fetch_add(1, Ordering::SeqCst);
+                write_http(
+                    &mut stream,
+                    "412 Precondition Failed",
+                    &[("Content-Type", "application/xml".into())],
+                    b"<Error><Code>PreconditionFailed</Code></Error>",
+                );
+                return;
+            }
+            if if_gen == Some("0") && guard.contains_key(&key) {
+                write_http(
+                    &mut stream,
+                    "412 Precondition Failed",
+                    &[("Content-Type", "application/xml".into())],
+                    b"<Error><Code>PreconditionFailed</Code></Error>",
+                );
+                return;
+            }
+            if let Some(copy_src) = headers.get("x-goog-copy-source") {
+                let decoded = percent_decode(copy_src.trim_start_matches('/'));
+                let src_key = decoded.split_once('/').map(|(_, k)| k).unwrap_or("");
+                if let Some((_, src_bytes)) = guard.get(src_key).cloned() {
+                    body = src_bytes;
+                } else {
+                    write_http(&mut stream, "404 Not Found", &[], b"");
+                    return;
+                }
+            }
+            let gen = gen_counter.fetch_add(1, Ordering::SeqCst);
+            guard.insert(key, (gen, body));
+            write_http(
+                &mut stream,
+                "200 OK",
+                &[("ETag", format!("\"{gen}\"")), ("x-goog-generation", gen.to_string())],
+                b"",
+            );
+        }
+        "DELETE" => {
+            if read_only.load(Ordering::SeqCst) {
+                write_http(
+                    &mut stream,
+                    "403 Forbidden",
+                    &[("Content-Type", "application/json".into())],
+                    br#"{"error":{"code":403,"message":"Caller does not have storage.objects.delete access."}}"#,
+                );
+                return;
+            }
+            objects.lock().unwrap().remove(&key);
+            write_http(&mut stream, "204 No Content", &[], b"");
+        }
+        _ => write_http(&mut stream, "405 Method Not Allowed", &[], b""),
+    }
+}
+
+/// Write a clean-pass test scanner script for `$FUNES_TRUFFLEHOG` so hermetic integration tests
+/// can exercise `funes push` against the local HTTP GCS stub without altering the fail-closed
+/// production gate.
+#[cfg(unix)]
+fn clean_test_scanner(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-trufflehog");
+    fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
 #[test]
@@ -86,29 +476,58 @@ fn config_cli_init_set_show_rm_and_malformed_refusal() {
     assert!(stdout.contains("team = gs://acme-bucket/funes"), "{stdout}");
     assert!(stdout.contains("personal = alice/funes-memory"), "{stdout}");
 
+    // Non-default `[gcs]` settings and bound alias arrow render cleanly in `config show`.
+    fs::write(
+        home.join("config.toml"),
+        "[gcs]\nservice_account_path = \"/etc/gcp/sa.json\"\nendpoint = \"http://127.0.0.1:4443\"\nskip_signature = true\ncache = false\n\n[remotes]\nteam = \"  gs://acme-bucket/funes/  \"\n",
+    )
+    .unwrap();
+    fs::write(home.join("bound"), "team\n").unwrap();
+    let out = funes_cmd(&home, &["config", "show"], &[]);
+    support::assert_success(&out);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bound: team -> gs://acme-bucket/funes"), "{stdout}");
+    assert!(stdout.contains("cache: false"), "{stdout}");
+    assert!(stdout.contains("service_account_path: /etc/gcp/sa.json"), "{stdout}");
+    assert!(stdout.contains("endpoint: http://127.0.0.1:4443"), "{stdout}");
+    assert!(stdout.contains("skip_signature: true"), "{stdout}");
+    fs::remove_file(home.join("bound")).unwrap();
+
     // Reject reserved name `local` and invalid target.
     let out = funes_cmd(&home, &["config", "set-remote", "local", "gs://acme/mem"], &[]);
     assert!(!out.status.success());
     let out = funes_cmd(&home, &["config", "set-remote", "bad", "/tmp/local"], &[]);
     assert!(!out.status.success());
 
-    let out = funes_cmd(&home, &["config", "rm-remote", "personal"], &[]);
+    let out = funes_cmd(&home, &["config", "rm-remote", "team"], &[]);
     support::assert_success(&out);
-    let out = funes_cmd(&home, &["config", "rm-remote", "personal"], &[]);
+    let out = funes_cmd(&home, &["config", "rm-remote", "team"], &[]);
     assert!(!out.status.success());
 
-    // Malformed config.toml fails loudly on read commands instead of silently falling back.
+    // Malformed config.toml fails loudly across read and status commands instead of silently falling back.
     fs::write(home.join("config.toml"), "[gcs]\nunknown_key = true\n").unwrap();
-    let out = funes_cmd(&home, &["recall", "anything"], &[]);
-    assert!(!out.status.success());
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("unknown field") || err.contains("parsing"), "{err}");
+    for args in [&["recall", "anything"][..], &["status"][..], &["bind", "local"][..]] {
+        let out = funes_cmd(&home, args, &[]);
+        assert!(!out.status.success(), "{args:?} must fail on malformed config");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("unknown field") || err.contains("parsing"),
+            "{args:?}: {err}"
+        );
+    }
 }
 
 #[test]
-fn bind_gcs_refuses_missing_and_unauthorized_buckets_without_creating_them() {
+fn bind_gcs_refuses_missing_unauthorized_and_malformed_buckets_without_creating_them() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("funes");
+
+    // Malformed gs:// URI fails immediately with bucket-validation error.
+    let out = funes_cmd(&home, &["bind", "gs://BadUpper/mem"], &[]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid GCS bucket name"), "{err}");
+    assert!(!home.join("bound").exists());
 
     let missing_ep = gcs_stub(
         "404 Not Found",
@@ -127,27 +546,197 @@ fn bind_gcs_refuses_missing_and_unauthorized_buckets_without_creating_them() {
     );
     assert!(!home.join("bound").exists());
 
-    // Alias resolves through config.toml before probing and surfaces 403 clearly.
+    // Hand-edited `[remotes]` alias with surrounding whitespace still resolves as a GCS remote
+    // across `bind`, `recall`, and `push` (never misclassified as a local path).
     let forbidden_ep = gcs_stub("403 Forbidden", r#"{"error":{"code":403,"message":"Access denied."}}"#);
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "[remotes]\nteam = \"  gs://locked-bucket/funes/  \"\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["bind", "team"][..],
+        &["recall", "query", "--memory", "team"][..],
+        &["push", "team", "--yes"][..],
+    ] {
+        let out = funes_cmd(
+            &home,
+            args,
+            &[("FUNES_GCS_ENDPOINT", &forbidden_ep), ("FUNES_GCS_SKIP_SIGNATURE", "1")],
+        );
+        assert!(!out.status.success(), "{args:?} must refuse 403");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not authorized to read gs://locked-bucket/funes")
+                && err.contains("application-default login"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!home.join("bound").exists());
+}
+
+/// Hermetic end-to-end GCS round-trip against the in-process HTTP XML-API fake GCS server using
+/// `STORAGE_EMULATOR_HOST` (zero GCP credentials, no Docker required):
+/// - fails closed when TruffleHog is absent;
+/// - first publish (`PUT` without ambient GCP creds), warm disk-cached recall (`cache/gcs` has
+///   `.lance` files and NO cached `_versions/*.manifest`), incremental append with an injected 412
+///   `Precondition Failed` manifest conflict proving retry recovery, compaction, and 403 read-only
+///   refusal on both `push` and `compact` (`roles/storage.objectUser`).
+#[cfg(unix)]
+#[test]
+fn gcs_http_emulator_round_trip_conflict_retry_and_readonly_refusal() {
+    let fake = FakeGcs::start("team-bucket");
+    let uri = "gs://team-bucket/proj";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("writer");
+    let reader_home = tmp.path().join("reader");
+    let src = tmp.path().join("turns");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("s1.funes.jsonl"),
+        r#"{"format":1,"session_id":"gcs-http-s1","cwd":"/work/app","turn_uuid":"t1","seq":0,"ts":"2026-12-27T10:00:00Z","role":"user","harness":"claude","blocks":[{"block_type":"text","text":"we moved shared agent memory to self-hosted Google Cloud Storage"}]}
+{"format":1,"session_id":"gcs-http-s1","cwd":"/work/app","turn_uuid":"t2","parent_uuid":"t1","seq":1,"ts":"2026-12-27T10:00:05Z","role":"assistant","harness":"claude","blocks":[{"block_type":"text","text":"GCS conditional puts give safe concurrent team pushes without an extra server."}]}
+"#,
+    )
+    .unwrap();
+
+    // Index locally.
+    support::assert_success(&funes_cmd(&home, &["index", src.to_str().unwrap(), "--yes"], &[]));
+
+    // 1. Secret gate remains strictly fail-closed for GCS pushes when TruffleHog is missing.
     let out = funes_cmd(
         &home,
-        &["config", "set-remote", "team", "gs://locked-bucket/funes"],
-        &[],
+        &["push", uri, "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", &fake.addr),
+            ("FUNES_TRUFFLEHOG", "/nonexistent/trufflehog-binary"),
+        ],
+    );
+    assert!(!out.status.success(), "GCS push must fail closed without TruffleHog");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.to_ascii_lowercase().contains("trufflehog"), "{err}");
+
+    let scanner = clean_test_scanner(tmp.path());
+    let scanner_str = scanner.to_str().unwrap();
+    let emu_env = [
+        ("STORAGE_EMULATOR_HOST", fake.addr.as_str()),
+        ("FUNES_TRUFFLEHOG", scanner_str),
+    ];
+
+    // 2. First publish over real HTTP (verifies PUT/DELETE work with STORAGE_EMULATOR_HOST and no GCP creds).
+    let out = funes_cmd(&home, &["push", uri, "--yes"], &emu_env);
+    support::assert_success(&out);
+    let push1 = String::from_utf8_lossy(&out.stdout);
+    assert!(push1.contains("pushed 2 chunks"), "{push1}");
+    assert!(
+        fake.keys().iter().any(|k| k.starts_with("proj/chunks.lance/data/")),
+        "expected Lance data files in fake GCS: {:?}",
+        fake.keys()
+    );
+
+    // 3. Remote recall from a clean FUNES_HOME populates cache/gcs with immutable `.lance` files
+    //    and never caches `_versions/*.manifest`.
+    let out = funes_cmd(
+        &reader_home,
+        &["recall", "self-hosted Google Cloud Storage", "--memory", uri, "-k", "2"],
+        &[("STORAGE_EMULATOR_HOST", fake.addr.as_str())],
     );
     support::assert_success(&out);
+    let recalled = String::from_utf8_lossy(&out.stdout);
+    assert!(recalled.contains("conditional puts"), "{recalled}");
+    assert!(recalled.contains(&format!("--memory {uri}")), "{recalled}");
+    let cached_files: Vec<PathBuf> = walkdir::WalkDir::new(reader_home.join("cache/gcs"))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| e.into_path())
+        .collect();
+    assert!(
+        cached_files.iter().any(|p| p.extension().is_some_and(|e| e == "lance")),
+        "expected cached .lance files: {cached_files:?}"
+    );
+    assert!(
+        cached_files.iter().all(|p| !p.to_string_lossy().ends_with(".manifest")),
+        "manifests must never be cached on disk: {cached_files:?}"
+    );
+
+    // 4. Incremental append with an injected 412 Precondition Failed on manifest PUT verifies the
+    //    CAS CommitConflict retry path recovers cleanly, followed by `--compact`.
+    fs::write(
+        src.join("s2.funes.jsonl"),
+        r#"{"format":1,"session_id":"gcs-http-s2","cwd":"/work/app","turn_uuid":"t1","seq":0,"ts":"2026-12-27T10:05:00Z","role":"assistant","harness":"pi","blocks":[{"block_type":"text","text":"second teammate session synced after CAS conflict retry"}]}
+"#,
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", src.to_str().unwrap(), "--yes"], &[]));
+    fake.inject_manifest_conflict_once();
+    let out = funes_cmd(&home, &["push", uri, "--yes", "--compact"], &emu_env);
+    support::assert_success(&out);
+    let push2 = String::from_utf8_lossy(&out.stdout);
+    assert!(push2.contains("pushed 1 chunks"), "{push2}");
+    assert_eq!(
+        fake.conflicts_injected(),
+        1,
+        "expected injected 412 conflict to be retried"
+    );
+
+    // Reader with warm cache immediately sees the newly pushed session.
+    let out = funes_cmd(
+        &reader_home,
+        &["recall", "CAS conflict retry", "--memory", uri, "-k", "2"],
+        &[("STORAGE_EMULATOR_HOST", fake.addr.as_str())],
+    );
+    support::assert_success(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("second teammate session"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // 5. Read-only bucket (200 on read/list, 403 on PUT/DELETE): both `push` and `compact` emit
+    //    actionable `roles/storage.objectUser` guidance.
+    fs::write(
+        src.join("s3.funes.jsonl"),
+        r#"{"format":1,"session_id":"gcs-http-s3","cwd":"/work/app","turn_uuid":"t1","seq":0,"ts":"2026-12-27T10:10:00Z","role":"assistant","harness":"pi","blocks":[{"block_type":"text","text":"third turn for read-only bucket refusal test"}]}
+"#,
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", src.to_str().unwrap(), "--yes"], &[]));
+    // Append one uncompacted turn while still writable so `compact` has real write work to attempt.
+    support::assert_success(&funes_cmd(&home, &["push", uri, "--yes"], &emu_env));
+
+    // Add a 4th turn locally so `push` also has real write work to attempt under read-only 403.
+    fs::write(
+        src.join("s4.funes.jsonl"),
+        r#"{"format":1,"session_id":"gcs-http-s4","cwd":"/work/app","turn_uuid":"t1","seq":0,"ts":"2026-12-27T10:12:00Z","role":"assistant","harness":"pi","blocks":[{"block_type":"text","text":"fourth turn blocked by read-only IAM policy"}]}
+"#,
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", src.to_str().unwrap(), "--yes"], &[]));
+
+    fake.set_read_only(true);
+    let out = funes_cmd(&home, &["push", uri, "--yes"], &emu_env);
+    assert!(!out.status.success(), "push to read-only GCS bucket must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("read-only for your GCP credentials") && err.contains("roles/storage.objectUser"),
+        "push read-only err: {err}"
+    );
 
     let out = funes_cmd(
         &home,
-        &["bind", "team"],
-        &[("FUNES_GCS_ENDPOINT", &forbidden_ep), ("FUNES_GCS_SKIP_SIGNATURE", "1")],
+        &["compact", uri],
+        &[("STORAGE_EMULATOR_HOST", fake.addr.as_str())],
     );
-    assert!(!out.status.success());
+    assert!(!out.status.success(), "compact on read-only GCS bucket must fail");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("not authorized to read gs://locked-bucket/funes") && err.contains("application-default login"),
-        "{err}"
+        err.contains("read-only for your GCP credentials") && err.contains("roles/storage.objectUser"),
+        "compact read-only err: {err}"
     );
-    assert!(!home.join("bound").exists());
 }
 
 /// Gated E2E test against a live GCS bucket or local `fake-gcs-server` emulator.

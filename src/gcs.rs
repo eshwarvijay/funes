@@ -92,25 +92,27 @@ fn validate_bucket(bucket: &str, uri: &str) -> Result<()> {
 }
 
 /// Whether `path` inside a Lance dataset is UUID-addressed and immutable once written, and therefore
-/// safe to cache on local disk indefinitely. Manifests (`_versions/*.manifest`, which use sequential
-/// version numbers that could be reused if a prefix is recreated) and mutable hint files
-/// (`_versions/latest_version_hint.json`) return `false` so they are always fetched live.
+/// safe to cache on local disk indefinitely. Anchored strictly after the `.lance/` table directory
+/// segment so a bucket prefix containing `_indices/` or `data/` cannot misclassify mutable files.
+/// Manifests (`_versions/*.manifest`, which use sequential version numbers that could be reused if
+/// a prefix is recreated) and mutable hint files (`_versions/latest_version_hint.json`) return
+/// `false` so they are always fetched live.
 pub fn is_immutable_lance_path(path: &str) -> bool {
     let p = path.trim_start_matches('/');
-    let has_seg = |seg: &str| p.starts_with(seg) || p.contains(&format!("/{seg}"));
-    if has_seg("data/") && p.ends_with(".lance") {
+    let rel = match p.rsplit_once(".lance/") {
+        Some((_, rest)) => rest,
+        None => p,
+    };
+    if rel.starts_with("data/") && rel.ends_with(".lance") {
         return true;
     }
     // Index files live under `_indices/<uuid>/<file>`.
-    if let Some(after) = p
-        .strip_prefix("_indices/")
-        .or_else(|| p.split_once("/_indices/").map(|(_, rest)| rest))
-    {
+    if let Some(after) = rel.strip_prefix("_indices/") {
         if after.contains('/') && !after.ends_with('/') {
             return true;
         }
     }
-    if has_seg("_transactions/") && p.ends_with(".txn") {
+    if rel.starts_with("_transactions/") && rel.ends_with(".txn") {
         return true;
     }
     false
@@ -136,25 +138,19 @@ fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -
     }
 
     // Endpoint precedence: FUNES_GCS_ENDPOINT > config.toml [gcs].endpoint > STORAGE_EMULATOR_HOST.
-    let env_endpoint = env("FUNES_GCS_ENDPOINT")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let cfg_endpoint = cfg
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let emulator = env("STORAGE_EMULATOR_HOST")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|host| {
-            if host.starts_with("http://") || host.starts_with("https://") {
-                host
-            } else {
-                format!("http://{host}")
-            }
-        });
+    let clean_endpoint = |raw: String| {
+        let trimmed = raw.trim().trim_end_matches('/').to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let env_endpoint = env("FUNES_GCS_ENDPOINT").and_then(clean_endpoint);
+    let cfg_endpoint = cfg.endpoint.as_deref().map(str::to_string).and_then(clean_endpoint);
+    let emulator = env("STORAGE_EMULATOR_HOST").and_then(clean_endpoint).map(|host| {
+        if host.starts_with("http://") || host.starts_with("https://") {
+            host
+        } else {
+            format!("http://{host}")
+        }
+    });
 
     let from_emulator = env_endpoint.is_none() && cfg_endpoint.is_none() && emulator.is_some();
     if let Some(endpoint) = env_endpoint.or(cfg_endpoint).or(emulator) {
@@ -185,6 +181,17 @@ fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -
         .unwrap_or(env_skip || (from_emulator && !has_explicit_creds));
     if skip {
         opts.insert("google_skip_signature".to_string(), "true".to_string());
+        // object_store 0.14.x honors `skip_signature` on GET/LIST, but `Request::send` (used by
+        // PUT/DELETE) still invokes `credentials.get_credential()` directly. Supplying a static
+        // placeholder bearer token when no explicit service-account/token was configured prevents
+        // unsigned emulator writes from failing on GCE metadata (169.254.169.254) or ambient ADC.
+        let has_explicit_token = opts.contains_key("google_service_account")
+            || ["GOOGLE_STORAGE_TOKEN", "GOOGLE_BEARER_TOKEN"]
+                .iter()
+                .any(|k| env(k).is_some_and(|v| !v.trim().is_empty()));
+        if !has_explicit_token {
+            opts.insert("google_bearer_token".to_string(), "unsigned".to_string());
+        }
     }
 
     opts
@@ -209,9 +216,11 @@ pub async fn probe(uri: &str, cfg: &GcsConfig) -> ProbeStatus {
         }
     }
     // Match lance-io's `GcsStoreProvider`, which also accepts `GOOGLE_STORAGE_TOKEN`.
-    if std::env::var("GOOGLE_BEARER_TOKEN")
-        .ok()
-        .is_none_or(|v| v.trim().is_empty())
+    let skipping = opts.get("google_skip_signature").map(String::as_str) == Some("true");
+    if !skipping
+        && std::env::var("GOOGLE_BEARER_TOKEN")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty())
     {
         if let Ok(tok) = std::env::var("GOOGLE_STORAGE_TOKEN") {
             let tok = tok.trim();
@@ -222,7 +231,7 @@ pub async fn probe(uri: &str, cfg: &GcsConfig) -> ProbeStatus {
     }
     // When request signing is explicitly skipped (local emulator), bypass ambient ADC file loading
     // so an unrelated or malformed ADC file on the host cannot break the unsigned probe.
-    if opts.get("google_skip_signature").map(String::as_str) == Some("true") {
+    if skipping {
         builder = builder.with_credentials(Arc::new(StaticCredentialProvider::new(GcpCredential {
             bearer: String::new(),
         })));
@@ -439,6 +448,8 @@ mod tests {
             "chunks.lance/_versions/latest_version_hint.json",
             "chunks.lance/_versions/",
             "chunks.lance/_indices/top-level",
+            "_indices/team/chunks.lance/_versions/latest_version_hint.json",
+            "data/team/chunks.lance/_versions/18446744073709551614.manifest",
             "README.md",
             "",
         ] {
@@ -482,9 +493,10 @@ mod tests {
         assert_eq!(opts.get("allow_http").map(String::as_str), Some("true"));
         assert_eq!(opts.get("google_skip_signature").map(String::as_str), Some("true"));
 
-        // STORAGE_EMULATOR_HOST without credentials auto-enables allow_http + skip_signature.
+        // STORAGE_EMULATOR_HOST without credentials auto-enables allow_http + skip_signature +
+        // static unsigned bearer token (for object_store PUT/DELETE) and strips trailing slash.
         let opts = storage_options_from(&GcsConfig::default(), |k| {
-            (k == "STORAGE_EMULATOR_HOST").then(|| "127.0.0.1:4443".into())
+            (k == "STORAGE_EMULATOR_HOST").then(|| "127.0.0.1:4443/".into())
         });
         assert_eq!(
             opts.get("google_base_url").map(String::as_str),
@@ -492,10 +504,11 @@ mod tests {
         );
         assert_eq!(opts.get("allow_http").map(String::as_str), Some("true"));
         assert_eq!(opts.get("google_skip_signature").map(String::as_str), Some("true"));
+        assert_eq!(opts.get("google_bearer_token").map(String::as_str), Some("unsigned"));
 
-        // FUNES_GCS_ENDPOINT beats config.toml endpoint.
+        // FUNES_GCS_ENDPOINT beats config.toml endpoint and strips trailing slash.
         let opts = storage_options_from(&cfg, |k| {
-            (k == "FUNES_GCS_ENDPOINT").then(|| "https://storage.internal".into())
+            (k == "FUNES_GCS_ENDPOINT").then(|| "https://storage.internal/".into())
         });
         assert_eq!(
             opts.get("google_base_url").map(String::as_str),

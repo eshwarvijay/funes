@@ -750,6 +750,17 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn read_only_error_gives_gcs_and_hf_guidance() {
+        let gcs = read_only_error("gs://readonly-bucket/mem").to_string();
+        assert!(
+            gcs.contains("roles/storage.objectUser") && gcs.contains("GCP credentials"),
+            "{gcs}"
+        );
+        let hf = read_only_error("acme/kb").to_string();
+        assert!(hf.contains("HF token") && !hf.contains("GCP"), "{hf}");
+    }
+
+    #[test]
     fn the_push_prompt_says_which_case_it_found() {
         let label = "hf://datasets/acme/memory";
         assert_eq!(
