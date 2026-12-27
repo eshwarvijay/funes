@@ -1,11 +1,10 @@
 //! `compact`: merge a memory's small fragments, add its unindexed rows to the search indexes and
 //! delete its old versions, local or remote, without indexing or pushing anything.
 
-use crate::hub;
 use crate::memory::dataset;
 use crate::memory::lock;
 use crate::memory::remote::{self, Compacted};
-use crate::memory::{Memory, MemoryState};
+use crate::memory::{Memory, MemoryState, RemoteBackend};
 use crate::ui;
 use anyhow::{anyhow, bail, Result};
 use lance::Dataset;
@@ -13,9 +12,19 @@ use lance::Dataset;
 /// Compact `target`, local or remote, and report the outcome.
 pub async fn run(target: Memory) -> Result<String> {
     let label = target.label();
+    let backend = target.remote_backend();
     compact(target).await.map_err(|e| {
-        if hub::is_read_only(&e) {
-            anyhow!("{label} is read-only for your token — compacting it needs write access (check your HF token)")
+        if remote::is_read_only(&e) {
+            match backend {
+                Some(RemoteBackend::Gcs) => anyhow!(
+                    "{label} is read-only for your GCP credentials — compacting it needs write \
+                     access (`roles/storage.objectUser`)"
+                ),
+                _ => anyhow!(
+                    "{label} is read-only for your token — compacting it needs write access \
+                     (check your HF token)"
+                ),
+            }
         } else {
             e
         }
@@ -52,16 +61,7 @@ async fn compact(target: Memory) -> Result<String> {
 /// exceeded.
 pub(crate) async fn compact_remote(w: &remote::Writable, message: &str) -> Result<String> {
     for _ in 0..=remote::MAX_COMMIT_RETRIES {
-        match remote::compact(
-            &w.repo,
-            &w.dataset_uri,
-            w.opts.clone(),
-            &w.rev,
-            message.to_string(),
-            ui::index_progress,
-        )
-        .await?
-        {
+        match remote::compact_writable(w, message.to_string(), ui::index_progress).await? {
             Compacted::Committed(oid) => return Ok(format!("  compacted (commit {oid})\n")),
             Compacted::Uncleaned(oid, e) => {
                 return Ok(format!(

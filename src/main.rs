@@ -7,7 +7,7 @@
 
 use funes::agents;
 use funes::commands::target::Target;
-use funes::commands::{add, ask, bind, compact, export, index, mcp, push, recall, scrub, sketch, update};
+use funes::commands::{add, ask, bind, compact, config, export, index, mcp, push, recall, scrub, sketch, update};
 use funes::hub;
 use funes::memory;
 use funes::ui::banner::Banner;
@@ -203,17 +203,18 @@ enum Cmd {
         /// Export only these sessions.
         #[arg(long, value_name = "SESSION")]
         sessions: Vec<String>,
-        /// Memory to export: a local path, `<org>/<repo>`, or a full `hf://…` URI. Omit for your
-        /// local memory.
+        /// Memory to export: a local path, `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…`
+        /// URI, or a configured `[remotes]` alias. Omit for your local memory.
         #[arg(long, value_name = "MEMORY")]
         memory: Option<String>,
     },
     /// Show the local index, and the memory this host is bound to with what this host has yet to
     /// push there.
     Status,
-    /// Publish your local memory's new embedded chunks to a remote memory on the HF Hub.
+    /// Publish your local memory's new embedded chunks to a remote memory (GCP GCS or HF Hub).
     Push {
-        /// Memory to publish to: `<org>/<repo>` or a full `hf://…` URI.
+        /// Memory to publish to: `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, or a
+        /// configured `[remotes]` alias in `~/.funes/config.toml`.
         #[arg(value_name = "MEMORY")]
         memory: String,
         /// Skip the confirmation when the target holds none of the chunks to publish.
@@ -233,10 +234,15 @@ enum Cmd {
     ///
     /// `funes index` and `funes push` also compact on their own.
     Compact {
-        /// Memory to compact: a local path, `<org>/<repo>`, or a full `hf://…` URI. Omit for your
-        /// local memory.
+        /// Memory to compact: a local path, `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…`
+        /// URI, or a configured `[remotes]` alias. Omit for your local memory.
         #[arg(value_name = "MEMORY")]
         memory: Option<String>,
+    },
+    /// Inspect and manage this host's local `~/.funes/config.toml` (remote aliases and GCS options).
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
     },
     /// Redact secrets from your local memory in place, such as the blocks a push holds back. Needs no
     /// source transcript, and cleans the local memory only: it does NOT scrub an already-published
@@ -251,8 +257,9 @@ enum Cmd {
     },
     /// Run as an MCP server over stdio (for Claude Code, Cursor, …).
     Mcp {
-        /// Memory to serve — an `<org>/<repo>` shorthand, an `hf://…` URI, a local path, or `local`.
-        /// Defaults to the memory this host is bound to, else your local memory.
+        /// Memory to serve — `gs://<bucket>[/<prefix>]`, an `<org>/<repo>` shorthand, an `hf://…`
+        /// URI, a configured `[remotes]` alias, a local path, or `local`. Defaults to the memory
+        /// this host is bound to, else your local memory.
         #[arg(value_name = "MEMORY")]
         memory: Option<String>,
     },
@@ -262,7 +269,8 @@ enum Cmd {
     /// has a local memory it has never published there. On a host bound to that memory already,
     /// does nothing. `local` unbinds.
     Bind {
-        /// The memory — an `<org>/<repo>` shorthand, an `hf://…` URI, or `local`.
+        /// The memory — `gs://<bucket>[/<prefix>]`, an `<org>/<repo>` shorthand, an `hf://…` URI,
+        /// a configured `[remotes]` alias, or `local`.
         #[arg(value_name = "MEMORY", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         memory: String,
     },
@@ -296,10 +304,38 @@ enum Cmd {
 // The `[MEMORY]` positional of `add`; the user-facing help comes from the field doc below.
 #[derive(Args)]
 struct AddMemory {
-    /// Memory to bind this host to first, as `funes bind` does — `<org>/<repo>` or an `hf://…` URI.
-    /// Omitted, the agent takes the memory the host is bound to.
+    /// Memory to bind this host to first, as `funes bind` does — `gs://<bucket>[/<prefix>]`,
+    /// `<org>/<repo>`, an `hf://…` URI, or a configured `[remotes]` alias. Omitted, the agent
+    /// takes the memory the host is bound to (local by default).
     #[arg(value_name = "MEMORY", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     memory: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Write a commented starter `~/.funes/config.toml` if none exists yet.
+    Init {
+        /// Overwrite an existing `~/.funes/config.toml` with the starter template.
+        #[arg(short, long)]
+        force: bool,
+    },
+    /// Show the local config path, active host binding, GCS options, and remote aliases.
+    Show,
+    /// Add or update a named remote alias in `~/.funes/config.toml`.
+    SetRemote {
+        /// Alias name (lowercase `[a-z0-9_-]`, not `local`).
+        #[arg(value_name = "NAME")]
+        name: String,
+        /// Remote memory URI (`gs://<bucket>[/<prefix>]`, `hf://datasets/<org>/<repo>`, or `<org>/<repo>`).
+        #[arg(value_name = "URI")]
+        uri: String,
+    },
+    /// Remove a named remote alias from `~/.funes/config.toml`.
+    RmRemote {
+        /// Alias name to remove.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
 }
 
 // Flattened into every ask agent so they share the question positional and the read `--memory`
@@ -328,9 +364,10 @@ enum AskAgent {
 /// Which memory a read verb reads. Shared by every verb that takes `--memory`.
 #[derive(Args)]
 struct MemoryOpts {
-    /// The memory to read, as it stands — an `<org>/<repo>` shorthand, an `hf://…` URI, a local
-    /// path, or `local`. Omitted, the memory this host is bound to, with this host's turns not yet
-    /// pushed to it; your local memory when the host is local.
+    /// The memory to read, as it stands — `gs://<bucket>[/<prefix>]`, an `<org>/<repo>` shorthand,
+    /// an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the
+    /// memory this host is bound to, with this host's turns not yet pushed to it; your local memory
+    /// when the host is local.
     #[arg(long = "memory", value_name = "MEMORY")]
     memory: Option<String>,
 }
@@ -471,6 +508,7 @@ async fn run() -> Result<()> {
             sessions,
             memory,
         } => {
+            funes::config::Config::load()?;
             let filter = export::ExportFilter {
                 harness,
                 repo,
@@ -516,6 +554,7 @@ async fn run() -> Result<()> {
             .await
         }
         Cmd::Status => {
+            funes::config::Config::load()?;
             let bound = memory::binding()?;
             let note = bind::legacy_note(bound.as_deref())?;
             print!("{}", recall::host_status(bound.as_deref(), note.as_deref()).await?);
@@ -542,7 +581,18 @@ async fn run() -> Result<()> {
             Ok(())
         }
         Cmd::Compact { memory } => {
+            funes::config::Config::load()?;
             print!("{}", compact::run(memory::Memory::resolve(memory)).await?);
+            Ok(())
+        }
+        Cmd::Config { action } => {
+            let out = match action {
+                ConfigAction::Init { force } => config::init(force)?,
+                ConfigAction::Show => config::show()?,
+                ConfigAction::SetRemote { name, uri } => config::set_remote(&name, &uri)?,
+                ConfigAction::RmRemote { name } => config::rm_remote(&name)?,
+            };
+            print!("{out}");
             Ok(())
         }
         Cmd::Scrub => scrub::run().await,
@@ -615,5 +665,37 @@ mod tests {
         for args in [&["funes", "bind", ""][..], &["funes", "add", "claude", ""]] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn config_subcommands_parse() {
+        let cli = Cli::try_parse_from(["funes", "config", "init", "--force"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::Init { force: true }
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "show"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::Show
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "set-remote", "team", "gs://my-bucket/funes"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::SetRemote { ref name, ref uri }
+            } if name == "team" && uri == "gs://my-bucket/funes"
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "rm-remote", "team"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::RmRemote { ref name }
+            } if name == "team"
+        ));
     }
 }

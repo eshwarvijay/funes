@@ -13,12 +13,13 @@ fastembed = { version = "5", optional = true }
 arrow-array = "59"               # RecordBatch types (must match lance's arrow version)
 arrow-schema = "59"              # Schema/Field/DataType for building batches
 arrow-select = "59"              # filter_record_batch: drop secret-bearing rows before a push
-# huggingface = hf:// reads/writes (Xet-cached).
-lance = { version = "=15.0.0", default-features = false, features = ["huggingface"] }  # Dataset open/scan/append + create_index, local and over hf://
-lance-io = { version = "=15.0.0", default-features = false, features = ["huggingface"] }  # hf:// object store + WrappingObjectStore
+# huggingface = hf:// reads/writes (Xet-cached); gcp = native gs:// reads/writes (conditional-put CAS).
+lance = { version = "=15.0.0", default-features = false, features = ["huggingface", "gcp"] }  # Dataset open/scan/append + create_index, local, hf://, and gs://
+lance-io = { version = "=15.0.0", default-features = false, features = ["huggingface", "gcp"] }  # hf:// + gs:// object stores + WrappingObjectStore
 lance-index = "=15.0.0"          # FTS/IVF index params + FullTextSearchQuery
 lance-linalg = "=15.0.0"         # MetricType for the IVF_PQ index
-object_store = "=0.14.2"         # the ObjectStore trait the capture wrapper implements (matches lance-io)
+object_store = { version = "=0.14.2", features = ["gcp"] }  # ObjectStore trait + GCP probe/fetcher (matches lance-io)
+toml = "0.8"                     # optional $FUNES_HOME/config.toml local config
 async-trait = "0.1"              # for the ObjectStore impl in src/memory/capture_store.rs
 bytes = "1"                      # captured write payloads
 chrono = "0.4"                   # ts parsing, status ages, install stamps

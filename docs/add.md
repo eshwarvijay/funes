@@ -8,9 +8,10 @@ itself.
 
 | I want to | Run |
 | --- | --- |
-| wire funes into an agent | `funes add <agent>` |
-| the same, with a memory that follows me across machines, or a team | `funes add <agent> <user\|org>/funes-memory` |
-| bind this host to another memory, or back to the local one | `funes bind <memory>`, `funes bind local` |
+| wire funes into an agent (local-only by default) | `funes add <agent>` |
+| the same, bound to a self-hosted GCP GCS bucket | `funes add <agent> gs://<bucket>/<prefix>` |
+| the same, bound to a Hugging Face Hub dataset | `funes add <agent> <user\|org>/funes-memory` |
+| bind this host to another memory (or alias), or back to local | `funes bind <memory>`, `funes bind local` |
 | bring an integration to its newest release | `funes update` |
 | run my own checkout of an integration | `funes add <agent> --from ~/dev/funes-integrations/<agent>` |
 | install an integration the catalog does not list | `funes add <id> --from <dir \| hf://…/<id>.tar.gz>` |
@@ -36,9 +37,9 @@ current is in [the repository's README](https://github.com/huggingface/funes-int
 
 A first add asks before it builds your first index, and declining installs nothing. At a terminal,
 it also asks whether your sessions are English or multilingual, which picks the memory's
-[embedding model](index.md#sessions-not-in-english). With an HF token, at a terminal, and no memory
-named or bound yet, it offers to set up `<user>/funes-memory` so your memory follows you across
-machines. Decline and it stays local.
+[embedding model](index.md#sessions-not-in-english). With no memory named or bound yet, `funes add`
+stays **local by default** — bind a remote anytime with `funes bind gs://<bucket>/<prefix>`
+([gcs.md](gcs.md)) or `funes bind <user|org>/funes-memory` ([push.md](push.md)).
 
 Then it binds the host to the memory you named or accepted, runs the integration's setup, which
 registers the read tools, installs the automation and converts the agent's existing sessions,
@@ -51,21 +52,23 @@ publishing, publishes to. `funes bind` sets it, every installed agent following,
 push to a memory this host never pushed to, which the hooks refuse ([push.md](push.md)). On a host
 bound to that memory already, it does nothing. On a local host, `funes add <agent> <memory>` binds
 the same way before installing the agent. On a bound host, it takes only the memory the host is
-bound to, so a typo moves no agent. The memory is an `<org>/<repo>` shorthand or a full `hf://…`
-URI.
+bound to, so a typo moves no agent. The memory is a `gs://<bucket>[/<prefix>]` URI, an
+`<org>/<repo>` shorthand, a full `hf://…` URI, or a `[remotes]` alias defined in
+`~/.funes/config.toml` (`funes config set-remote`).
 
 ```bash
-funes add <agent> <user|org>/funes-memory   # binds this host, then installs the agent on it
-funes add <other-agent>                     # installs another agent on the same memory
-funes bind <user|org>/other-memory          # every installed agent follows
-funes bind local                            # back to the local memory, every agent following
+funes add <agent> gs://<bucket>/funes-memory   # binds this host to GCS, then installs the agent
+funes add <agent> <user|org>/funes-memory      # or binds to an HF Hub dataset
+funes add <other-agent>                        # installs another agent on the same memory
+funes bind <memory-or-alias>                   # every installed agent follows
+funes bind local                               # back to the local memory, every agent following
 ```
 
-- A memory the Hub won't show (no token, or one without access) is refused, and so is one the Hub
-  can't be reached for while the host is bound to another.
-- A memory that does not exist on the Hub yet: `funes add` offers to create it (default no, to
-  catch typos). Repositories funes creates are **private**. An existing repository keeps its
-  visibility.
+- A memory the remote won't show (missing credentials or no access) is refused, and so is one that
+  can't be reached while the host is bound to another.
+- A remote that does not exist yet: for an HF Hub repo, `funes add` / `funes bind` offers to create
+  it (default no, private). For a GCS bucket, `funes` never creates buckets automatically — create
+  it with `gcloud storage buckets create` or Terraform first ([gcs.md](gcs.md)).
 - A memory holds one [embedding model](index.md#sessions-not-in-english), so `funes bind` and
   `funes add` refuse one embedded with another model than your local memory. On a host with no
   local memory yet, they create it with the memory's model.

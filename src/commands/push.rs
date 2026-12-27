@@ -21,14 +21,14 @@
 //! sessions named with `--sessions`. Rows awaiting embedding stay local until a later push.
 
 use super::compact;
-use crate::hub;
+use crate::config::Config;
 use crate::inference::{self, embed_batched, EmbeddingModel};
 use crate::memory::card::{self, CardAction, CardCtx};
 use crate::memory::dataset::{self, RecordBatch};
 use crate::memory::lock;
 use crate::memory::receipt;
 use crate::memory::remote::{self, Appended, Compacted};
-use crate::memory::{Memory, MemoryState};
+use crate::memory::{Memory, MemoryState, RemoteBackend};
 use crate::ui::prompt::confirm;
 use crate::{chunk, scan, ui};
 use anyhow::{anyhow, bail, Result};
@@ -212,6 +212,7 @@ fn named_ids(by_session: &HashMap<String, Vec<String>>, sessions: &[String]) -> 
 /// `funes push`: publish to the memory `spec` names. Unless `yes`, a memory that holds none of the
 /// chunks to publish is confirmed at a terminal first, and refused off one.
 pub async fn run(spec: &str, compact: bool, yes: bool, sessions: &[String]) -> Result<Pushed> {
+    Config::load()?;
     let confirm = if yes {
         Confirm::Yes
     } else {
@@ -220,7 +221,7 @@ pub async fn run(spec: &str, compact: bool, yes: bool, sessions: &[String]) -> R
     run_push(Memory::parse(spec), compact, confirm, sessions)
         .await
         .map_err(|e| {
-            if hub::is_read_only(&e) {
+            if remote::is_read_only(&e) {
                 read_only_error(spec)
             } else {
                 e
@@ -228,9 +229,18 @@ pub async fn run(spec: &str, compact: bool, yes: bool, sessions: &[String]) -> R
         })
 }
 
-/// The error for a token the Hub lets read `label` but not write to.
+/// The error for credentials the remote lets read `label` but not write to.
 pub(crate) fn read_only_error(label: &str) -> anyhow::Error {
-    anyhow!("{label} is read-only for your token — recall can read it, but publishing needs write access (check your HF token)")
+    match Memory::parse(label).remote_backend() {
+        Some(RemoteBackend::Gcs) => anyhow!(
+            "{label} is read-only for your GCP credentials — recall can read it, but publishing \
+             needs write access (`roles/storage.objectUser`)"
+        ),
+        _ => anyhow!(
+            "{label} is read-only for your token — recall can read it, but publishing needs write \
+             access (check your HF token)"
+        ),
+    }
 }
 
 /// The push confirmation for a target holding none of the chunks to publish. Fails closed (returns
@@ -293,7 +303,10 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
     let uri = match &target {
         Memory::Remote { uri } => uri.clone(),
         Memory::Local { .. } => {
-            bail!("push target must be a remote `hf://` memory — it publishes your local index up to the Hub")
+            bail!(
+                "push target must be a remote memory (`gs://…`, `hf://…`, `<org>/<repo>`, or a \
+                 configured `[remotes]` alias) — it publishes your local index to the remote"
+            )
         }
     };
 
@@ -440,21 +453,17 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
     }
     let pushed_ids = dataset::ids_in(&batches);
 
-    // The dataset card rides the data commit — created when the repo has none, refreshed when it
-    // carries the funes markers, a hand-written card left alone (see `card_file`). Root stores
-    // only: the root README describes the whole repo, which a prefixed memory is only part of
-    // (and two stores sharing a repo would fight over one card's stats) — under a prefix it's
-    // the owner's. The chunk count is the post-push total — best-effort: rows another writer
-    // lands concurrently are missed until the next push refreshes the card.
-    let date = Utc::now().format("%Y-%m-%d").to_string();
-    let ctx = CardCtx {
-        repo: &w.repo_id,
-        chunks: remote_ids.len() as u64 + n_chunks as u64,
-        embedding_model: model.id(),
-        date: &date,
-    };
-    let (card_body, card_note) = if w.prefix.is_empty() {
-        card_file(remote::fetch_readme(&w.repo, &w.rev).await, &ctx)
+    // The dataset card rides the data commit on HF Hub repos (root stores only). GCS buckets do
+    // not render Hugging Face dataset cards, so nothing extra is written there.
+    let (card_body, card_note) = if let Some(hf) = w.hf().filter(|hf| hf.prefix.is_empty()) {
+        let date = Utc::now().format("%Y-%m-%d").to_string();
+        let ctx = CardCtx {
+            repo: &hf.repo_id,
+            chunks: remote_ids.len() as u64 + n_chunks as u64,
+            embedding_model: model.id(),
+            date: &date,
+        };
+        card_file(remote::fetch_readme(&hf.repo, &hf.rev).await, &ctx)
     } else {
         (None, String::new())
     };
@@ -465,21 +474,11 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
         .map(|body| BTreeMap::from([("README.md".to_string(), Bytes::from(body))]))
         .unwrap_or_default();
 
-    // 5. First publish: `remote` builds the dataset locally (data + indexes) and uploads it in
-    // one commit; the card rides along.
+    // 5. First publish: build/write the dataset (data + indexes) and publish it; the card rides
+    // along on HF Hub.
     if first_publish {
         eprintln!("building the dataset to publish…");
-        let oid = remote::first_publish(
-            &w.repo,
-            &w.prefix,
-            batches,
-            model,
-            &w.rev,
-            message,
-            &extra,
-            ui::index_progress,
-        )
-        .await?;
+        let oid = remote::first_publish_to(&w, batches, model, message, &extra, ui::index_progress).await?;
         let Some(oid) = oid else {
             return Ok(format!("{}: nothing new to upload\n", target.label()).into());
         };
@@ -502,17 +501,7 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
     eprintln!("uploading {n_chunks} chunk(s) to {}…", target.label());
     let mut attempts = 0u32;
     let (oid, unindexed, text_indexed) = loop {
-        let attempt = remote::append(
-            &w.repo,
-            &w.dataset_uri,
-            w.opts.clone(),
-            &w.rev,
-            message.clone(),
-            batches.clone(),
-            model,
-            &extra,
-        )
-        .await?;
+        let attempt = remote::append_to(&w, batches.clone(), model, message.clone(), &extra).await?;
         match attempt {
             Appended::Committed {
                 oid,
@@ -727,16 +716,7 @@ fn gated_rows(
 /// Best-effort compaction during a normal push: one attempt, never retried. The data is already
 /// committed, so any failure here is a warning — the next push past the threshold tries again.
 async fn compact_auto(w: &remote::Writable) -> String {
-    match remote::compact(
-        &w.repo,
-        &w.dataset_uri,
-        w.opts.clone(),
-        &w.rev,
-        "funes push: compact".to_string(),
-        ui::index_progress,
-    )
-    .await
-    {
+    match remote::compact_writable(w, "funes push: compact".to_string(), ui::index_progress).await {
         Ok(Compacted::Committed(oid)) => format!("  compacted (commit {oid})\n"),
         Ok(Compacted::Uncleaned(oid, e)) => format!(
             "  compacted (commit {oid})\n  note: old versions not deleted ({e:#}); \

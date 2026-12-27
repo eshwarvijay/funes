@@ -16,11 +16,13 @@ This directory contains the user guides and design notes for
 
 ## Sharing and configuration
 
-- [Publishing and sharing](push.md) — publish a memory to the Hugging Face Hub and share it across
-  machines or teams.
+- [Self-hosting on GCP GCS](gcs.md) — store and share a memory inside your own Google Cloud Storage
+  bucket (`gs://`) with IAM, local aliases, and read caching.
+- [Publishing and sharing](push.md) — publish a memory to GCP GCS or the Hugging Face Hub and share
+  it across machines or teams.
 - [Exporting trajectories](export.md) — export a memory's sessions as ATIF v1.7 trajectory files.
-- [Configuration and local files](configuration.md) — state paths, caches, authentication,
-  integration files, and environment overrides.
+- [Configuration and local files](configuration.md) — state paths, `~/.funes/config.toml`, caches,
+  authentication, integration files, and environment overrides.
 - [Remote-memory caching](hub-caching.md) — how `hf://` recall caches immutable Lance files.
 
 ## Design and reference

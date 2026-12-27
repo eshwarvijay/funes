@@ -745,4 +745,15 @@ mod tests {
         );
         assert_eq!(second.last().map(|id| id + 1), first.first().copied());
     }
+
+    #[test]
+    fn recall_agent_preserves_gcs_memory_hint() {
+        let mut h = hit("2026-06-19T01:29:59.000Z", "text", "the decision was made");
+        h.memory = "gs://acme-team/funes".to_string();
+        let out = recall_agent("", &[(h, 0.578)]);
+        assert!(
+            out.contains("→ get 0123456789abcdef --from 4 --to 10 --memory gs://acme-team/funes\n"),
+            "{out}"
+        );
+    }
 }

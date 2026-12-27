@@ -51,7 +51,7 @@ pub struct RecallRequest {
     #[schemars(description = "Restrict to turns on or before this date, `YYYY-MM-DD`")]
     pub until: Option<String>,
     #[schemars(
-        description = "Memory to read for this call, as it stands — `<org>/<repo>`, an `hf://…` URI, a local path, or `local`. Omitted, the server's memory, with this host's turns not yet pushed to it when the host is bound to it."
+        description = "Memory to read for this call, as it stands — `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the server's memory, with this host's turns not yet pushed to it when the host is bound to it."
     )]
     pub memory: Option<String>,
 }
@@ -93,7 +93,7 @@ pub struct SessionsRequest {
     )]
     pub offset: Option<usize>,
     #[schemars(
-        description = "Memory to list, as it stands — `<org>/<repo>`, an `hf://…` URI, a local path, or `local`. Omitted, the server's memory, with the sessions this host has not finished pushing listed from the local memory when the host is bound to it."
+        description = "Memory to list, as it stands — `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the server's memory, with the sessions this host has not finished pushing listed from the local memory when the host is bound to it."
     )]
     pub memory: Option<String>,
 }
@@ -118,7 +118,7 @@ pub struct ScanRequest {
     #[schemars(description = "Characters of surrounding text shown on each side of a match")]
     pub context: Option<usize>,
     #[schemars(
-        description = "Memory to scan, as it stands — `<org>/<repo>`, an `hf://…` URI, a local path, or `local`. Omitted, the server's memory, where a session this host has not finished pushing is read from the local memory."
+        description = "Memory to scan, as it stands — `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the server's memory, where a session this host has not finished pushing is read from the local memory."
     )]
     pub memory: Option<String>,
 }
@@ -143,7 +143,7 @@ pub struct SketchRequest {
     #[schemars(description = "Last turn to digest, as the session's own seq.")]
     pub to: Option<i64>,
     #[schemars(
-        description = "Memory to read for this call, as it stands — `<org>/<repo>`, an `hf://…` URI, a local path, or `local`. Omitted, the server's memory, where a session this host has not finished pushing is read from the local memory."
+        description = "Memory to read for this call, as it stands — `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the server's memory, where a session this host has not finished pushing is read from the local memory."
     )]
     pub memory: Option<String>,
 }
@@ -152,7 +152,7 @@ pub struct SketchRequest {
 #[serde(deny_unknown_fields)]
 pub struct StatusRequest {
     #[schemars(
-        description = "Memory to inspect — `<org>/<repo>`, an `hf://…` URI, a local path, or `local`. Omitted, the server's memory."
+        description = "Memory to inspect — `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the server's memory."
     )]
     pub memory: Option<String>,
 }

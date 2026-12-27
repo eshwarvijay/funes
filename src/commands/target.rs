@@ -7,6 +7,7 @@
 //! a push. A read naming a memory, the bound one included, reads it as it stands.
 
 use super::recall::{memory_hint, Candidates, Search, SessionPool};
+use crate::config::Config;
 use crate::memory::{self, receipt, Memory, MemoryState};
 use anyhow::Result;
 
@@ -37,6 +38,7 @@ impl Target {
     /// What a call reads: the memory it names, as it stands. Naming none, the memory this host is
     /// bound to, as it will be after the next push, and the local memory when the host is local.
     pub fn resolve(spec: Option<&str>) -> Result<Target> {
+        Config::load()?;
         Ok(resolve_with(bound()?, spec))
     }
 
@@ -44,6 +46,7 @@ impl Target {
     /// memory when this host is bound to it, as it stands otherwise. A server started on none
     /// serves what [`Target::resolve`] gives a call naming none.
     pub fn served(spec: Option<&str>) -> Result<Target> {
+        Config::load()?;
         Ok(served_with(bound()?, spec))
     }
 

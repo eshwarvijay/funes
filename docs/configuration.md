@@ -1,8 +1,11 @@
 # Configuration and local files
 
-funes has no global configuration file. A read's memory is the one it names, else the one this
-host is bound to (`funes bind`), else the local memory; the hooks publish to the bound memory. The
-files below hold the local derived memory, incremental state, the binding, and integration wiring.
+funes requires no configuration file — by default it is 100% local (`~/.funes/memory`). An optional
+per-host `~/.funes/config.toml` (`funes config init`) lets each developer define named remote
+aliases (`[remotes]`) and optional GCP Cloud Storage overrides (`[gcs]`). A read's memory is the
+one it names, else the one this host is bound to (`funes bind`), else the local memory; the hooks
+publish to the bound memory. The files below hold the local derived memory, incremental state, the
+binding, optional local config, and integration wiring.
 
 ## The funes home
 
@@ -24,6 +27,8 @@ benchmarks, and tests because it leaves the normal local memory untouched.
 | `index-coverage.json` | The last sweep's small coverage snapshot used by `funes status`. |
 | `pushed/` | Per-remote receipts used to report this host's pending push coverage. |
 | `bound` | The memory this host is bound to, as typed to `funes bind`; absent when the host is local. |
+| `config.toml` | Optional local configuration: `[remotes]` aliases and `[gcs]` transport overrides (managed with `funes config`). |
+| `cache/gcs/` | Local whole-file read-through cache for immutable Lance files fetched from `gs://` remotes. |
 
 The memory and indexing state are derived from the original agent transcripts and can be rebuilt,
 and push receipts can be recreated by running `funes push <memory>`.
@@ -83,6 +88,9 @@ file-grained cache design and cold-versus-warm behavior.
 | `FUNES_MEMORY` | Per-run memory override understood by the pi extension; otherwise its copy of the host's binding is used. |
 | `FUNES_INTEGRATIONS` | Directory `funes add` installs an agent integration from, instead of the published one. funes can't vouch for those files, so it asks you to confirm before running them — once, until they change. |
 | `FUNES_TRUFFLEHOG` | Explicit TruffleHog binary for secret scanning. Push and scrub refuse to run without one. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Standard GCP ADC / service account / Workload Identity JSON file for `gs://` memories (see [gcs.md](gcs.md)). |
+| `FUNES_GCS_ENDPOINT`, `STORAGE_EMULATOR_HOST` | Custom GCS API endpoint or local emulator address (`fake-gcs-server`) for `gs://` memories. |
+| `FUNES_GCS_SKIP_SIGNATURE` | Set to `1`/`true` to skip GCS request signing against unauthenticated local emulators. |
 | `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HUGGINGFACE_TOKEN` | Hugging Face authentication, in the precedence shown above. |
 | `HF_TOKEN_PATH` | The token file, when it is not `$HF_HOME/token`. |
 | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Set to anything: no token is used, from the variables or a file. |

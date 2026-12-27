@@ -34,6 +34,8 @@
 //! the object store Lance already built (`wrap`'s `original`), so we decorate it and never reconstruct
 //! anything. It is also the non-deprecated seam.
 
+pub(crate) mod gcs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -162,7 +164,7 @@ pub(crate) async fn append(
 }
 
 /// Refuse `model` when it differs from `ds`'s embedding model.
-fn same_model(ds: &Dataset, model: EmbeddingModel) -> Result<()> {
+pub(crate) fn same_model(ds: &Dataset, model: EmbeddingModel) -> Result<()> {
     let there = dataset::embedding_model(ds)?;
     ensure!(
         model == there,
@@ -627,10 +629,26 @@ fn captured_deletes(wrapper: &CaptureWrapper) -> Vec<CommitOperation> {
 /// keeps moving under us, so a busy remote can't spin forever.
 pub(crate) const MAX_COMMIT_RETRIES: u32 = 10;
 
-/// A remote memory opened for a write: its repo handle, with no HTTP retries as [`compact`]
-/// requires, the branch reads pin to, its table's URI and the storage options a Lance open of it
-/// takes.
-pub(crate) struct Writable {
+/// A remote memory opened for a write: either an HF Hub dataset repo or a GCP GCS bucket prefix.
+pub(crate) enum Writable {
+    Hf(HfWritable),
+    Gcs(gcs::GcsWritable),
+}
+
+impl Writable {
+    /// The underlying Hugging Face write handle when this target lives on the Hub.
+    pub(crate) fn hf(&self) -> Option<&HfWritable> {
+        match self {
+            Writable::Hf(w) => Some(w),
+            Writable::Gcs(_) => None,
+        }
+    }
+}
+
+/// A Hugging Face Hub remote memory opened for a write: its repo handle, with no HTTP retries as
+/// [`compact`] requires, the branch reads pin to, its table's URI and the storage options a Lance
+/// open of it takes.
+pub(crate) struct HfWritable {
     pub(crate) repo: HFRepository<RepoTypeDataset>,
     /// `<owner>/<name>`.
     pub(crate) repo_id: String,
@@ -641,22 +659,96 @@ pub(crate) struct Writable {
     pub(crate) opts: HashMap<String, String>,
 }
 
-/// The remote memory at `uri`, opened for a write. Writing needs a Hugging Face token.
+/// The remote memory at `uri`, opened for a write. Dispatches between `gs://` (GCP GCS) and
+/// `hf://` (Hugging Face Hub).
 pub(crate) fn writable(uri: &str) -> Result<Writable> {
+    if crate::gcs::is_gcs_uri(uri) {
+        return Ok(Writable::Gcs(gcs::writable(uri)?));
+    }
     let (owner, name, prefix) = hub::parse_hf(uri)?;
     let token = hub::hf_token().with_context(|| format!("no HF token (set HF_TOKEN) — writing to {uri} needs one"))?;
     let repo_id = format!("{owner}/{name}");
     let repo = hub::client(Some(token.as_str()), false)?.dataset(owner, name);
     let rev = super::READ_BRANCH.to_string();
     let opts = HashMap::from([("hf_token".to_string(), token), ("revision".to_string(), rev.clone())]);
-    Ok(Writable {
+    Ok(Writable::Hf(HfWritable {
         repo,
         repo_id,
         prefix,
         rev,
         dataset_uri: dataset::table_uri(uri),
         opts,
-    })
+    }))
+}
+
+/// Whether `err` is any remote backend refusing a write due to read-only permissions.
+pub(crate) fn is_read_only(err: &anyhow::Error) -> bool {
+    hub::is_read_only(err) || crate::gcs::is_read_only(err)
+}
+
+/// Publish the initial dataset to `w` (HF Hub or GCS).
+pub(crate) async fn first_publish_to(
+    w: &Writable,
+    batches: Vec<RecordBatch>,
+    model: EmbeddingModel,
+    message: String,
+    extra_files: &BTreeMap<String, Bytes>,
+    on_event: impl Fn(IndexBuildEvent),
+) -> Result<Option<String>> {
+    match w {
+        Writable::Hf(w) => {
+            first_publish(
+                &w.repo,
+                &w.prefix,
+                batches,
+                model,
+                &w.rev,
+                message,
+                extra_files,
+                on_event,
+            )
+            .await
+        }
+        Writable::Gcs(w) => gcs::first_publish(w, batches, model, on_event).await,
+    }
+}
+
+/// Append `batches` to `w` (HF Hub or GCS), reporting [`Appended::Conflict`] on a concurrent write.
+pub(crate) async fn append_to(
+    w: &Writable,
+    batches: Vec<RecordBatch>,
+    model: EmbeddingModel,
+    message: String,
+    extra_files: &BTreeMap<String, Bytes>,
+) -> Result<Appended> {
+    match w {
+        Writable::Hf(w) => {
+            append(
+                &w.repo,
+                &w.dataset_uri,
+                w.opts.clone(),
+                &w.rev,
+                message,
+                batches,
+                model,
+                extra_files,
+            )
+            .await
+        }
+        Writable::Gcs(w) => gcs::append(w, batches, model).await,
+    }
+}
+
+/// Compact `w` (HF Hub or GCS), reporting [`Compacted::Conflict`] on a concurrent write.
+pub(crate) async fn compact_writable(
+    w: &Writable,
+    message: String,
+    on_event: impl Fn(IndexBuildEvent),
+) -> Result<Compacted> {
+    match w {
+        Writable::Hf(w) => compact(&w.repo, &w.dataset_uri, w.opts.clone(), &w.rev, message, on_event).await,
+        Writable::Gcs(w) => gcs::compact(w, on_event).await,
+    }
 }
 
 /// Read the commit at the tip of branch `rev` — the parent-commit guard for the next commit.

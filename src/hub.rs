@@ -120,7 +120,7 @@ fn read_install_id(path: &Path) -> Option<String> {
 /// `<org>/<repo>[/…]` with no scheme and not a path (`/` `.` `~`, or a Windows one) → an HF dataset
 /// shorthand.
 pub fn is_remote_shorthand(spec: &str) -> bool {
-    !spec.starts_with(['/', '.', '~']) && !is_windows_path(spec) && spec.contains('/')
+    !spec.starts_with(['/', '.', '~']) && !is_windows_path(spec) && !spec.contains("://") && spec.contains('/')
 }
 
 /// Whether `spec` is spelled as a Windows path: under a drive (`C:\memory`, `C:/memory`), or with a

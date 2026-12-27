@@ -49,6 +49,16 @@ pub fn bound_file() -> PathBuf {
     dir().join("bound")
 }
 
+/// Optional per-host local configuration (`[gcs]`, `[remotes]`).
+pub fn config_file() -> PathBuf {
+    dir().join("config.toml")
+}
+
+/// Local read-through cache for immutable Lance files fetched from GCS (`gs://`).
+pub fn gcs_cache_dir() -> PathBuf {
+    dir().join("cache/gcs")
+}
+
 /// What indexing recorded of each source unit.
 pub fn index_state_file() -> PathBuf {
     dir().join("state.json")

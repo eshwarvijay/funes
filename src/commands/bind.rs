@@ -7,10 +7,12 @@ use super::add::{prepare_agent, setup_add};
 use super::index;
 use super::push;
 use crate::agents::registry;
+use crate::config::Config;
 use crate::hub;
 use crate::inference::EmbeddingModel;
 use crate::memory::dataset;
-use crate::memory::{self, receipt, Memory, MemoryState, Reachability};
+use crate::memory::remote;
+use crate::memory::{self, receipt, Memory, MemoryState, Reachability, RemoteBackend};
 use crate::traces::spool;
 use crate::ui::prompt::confirm;
 use anyhow::{bail, Context, Result};
@@ -27,20 +29,27 @@ pub(crate) struct Resolved {
     pub(crate) created: bool,
 }
 
-/// The memory `spec` names, checked on the Hub (a typo guard, offering to create it); `None` for
-/// `local`.
+/// The memory `spec` names, checked on its remote (a typo guard, offering to create an HF repo
+/// when missing, and refusing missing GCS buckets); `None` for `local`. A `[remotes]` alias in
+/// `$FUNES_HOME/config.toml` is resolved to its target URI so agent integrations hold a
+/// self-contained URI.
 pub(crate) async fn resolve_named(spec: &str) -> Result<Option<Resolved>> {
+    let cfg = Config::load()?;
     match spec.trim() {
         "local" => Ok(None),
         spec => {
+            let effective = cfg.resolve_alias(spec).unwrap_or(spec);
             // An absolute path stays a memory, for the tests. A bare word is a mistyped name, or an
             // agent's id.
-            if matches!(Memory::parse(spec), Memory::Local { path } if !path.is_absolute()) {
-                bail!("{spec:?} is not a memory — name one as `<org>/<repo>` or an `hf://…` URI");
+            if matches!(Memory::parse(effective), Memory::Local { path } if !path.is_absolute()) {
+                bail!(
+                    "{spec:?} is not a memory — name one as `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, \
+                     an `hf://…` URI, or a `[remotes]` alias in `~/.funes/config.toml`"
+                );
             }
             Ok(Some(Resolved {
-                memory: spec.to_string(),
-                created: ensure_remote_exists(spec).await?,
+                memory: effective.to_string(),
+                created: ensure_remote_exists(effective).await?,
             }))
         }
     }
@@ -50,6 +59,7 @@ pub(crate) async fn resolve_named(spec: &str) -> Result<Option<Resolved>> {
 /// the first push when this host has a local memory and owes one. A host bound to `spec` already is
 /// left as it is.
 pub async fn run(spec: &str) -> Result<()> {
+    Config::load()?;
     // `local` always runs: a host with no record may have agents an older funes bound elsewhere.
     if spec.trim() != "local" && memory::binding()?.is_some_and(|bound| memory::names(spec, &bound)) {
         return Ok(());
@@ -244,6 +254,11 @@ async fn ensure_remote_exists(remote: &str) -> Result<bool> {
         Reachability::Offline => Ok(false),
         Reachability::Unauthorized => Err(target.unauthorized_error()),
         Reachability::Missing => {
+            // Never auto-create GCP buckets: region, IAM, and KMS stay under GCP admin/Terraform
+            // control.
+            if target.remote_backend() == Some(RemoteBackend::Gcs) {
+                return Err(target.missing_error());
+            }
             let (owner, name, _) = hub::parse_hf(uri)?;
             if std::io::stdin().is_terminal()
                 && confirm(
@@ -322,7 +337,7 @@ pub(crate) async fn first_push(remote: &str, created: bool) -> Result<()> {
             print!("{}", pushed.report);
             Ok(())
         }
-        Err(e) if hub::is_read_only(&e) => {
+        Err(e) if remote::is_read_only(&e) => {
             eprintln!("{}.", push::read_only_error(remote));
             Ok(())
         }

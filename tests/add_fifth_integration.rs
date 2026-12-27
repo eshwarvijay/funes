@@ -35,20 +35,6 @@ lassign [wait] pid spawn_id os_error status
 exit $status
 "#;
 
-/// The same, accepting to keep the memory on the Hub.
-const ANSWER_YES_TO_THE_HUB: &str = r#"
-set timeout 120
-spawn {*}$argv
-expect {
-    -re {Trust it\? \[y/N\] $} { send "y\r"; exp_continue }
-    -re {across machines\? \[Y/n\] $} { send "y\r"; exp_continue }
-    -re {Proceed\? \[Y/n\] $} { send "y\r"; exp_continue }
-    eof
-}
-lassign [wait] pid spawn_id os_error status
-exit $status
-"#;
-
 /// The same, declining to trust the integration.
 const DECLINE_TRUST: &str = r#"
 set timeout 120
@@ -1609,20 +1595,47 @@ fn bind_refuses_a_memory_it_cannot_check() {
     assert_eq!(fs::read_to_string(&bound).unwrap().trim(), memory);
 }
 
-/// The memory a first add offers on the Hub is checked as `funes bind` checks one: refused, it
-/// stops the add before anything is installed or bound.
+/// A bare `funes add` stays local by default even when an HF token is present (no automatic Hub
+/// prompt); an explicitly named Hub memory that refuses access still stops before installing or
+/// binding.
 #[test]
-fn a_refused_hub_memory_stops_the_add_that_offered_it() {
+fn a_bare_add_stays_local_even_with_an_hf_token_and_an_explicit_refused_hub_stops() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let funes_home = tmp.path().join("funes");
     let log = tmp.path().join("setup.log");
     bundle(&home.join("integrations/clyde"), "clyde", 1, "");
     let script = home.join("answers.exp");
-    fs::write(&script, ANSWER_YES_TO_THE_HUB).unwrap();
+    fs::write(&script, ANSWER_YES).unwrap();
     let script = script.to_str().unwrap();
     let hub = format!("HF_ENDPOINT={}", hub_refusing("403 Forbidden"));
 
+    // Explicit Hub memory refused by 403 stops before setup or binding.
+    let argv = [
+        "expect",
+        "-f",
+        script,
+        "--",
+        "env",
+        "-u",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "HF_TOKEN=hf_test",
+        &hub,
+        env!("CARGO_BIN_EXE_funes"),
+        "add",
+        "clyde",
+        "tester/funes-memory",
+    ];
+    let out = run(&argv, &home, &funes_home, &log);
+    let transcript = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && transcript.contains("not authorized to read hf://datasets/tester/funes-memory"),
+        "{transcript}"
+    );
+    assert!(!log.exists(), "setup ran");
+    assert!(!funes_home.join("bound").exists());
+
+    // Bare add with HF_TOKEN set stays local without prompting for the Hub.
     let argv = [
         "expect",
         "-f",
@@ -1639,12 +1652,9 @@ fn a_refused_hub_memory_stops_the_add_that_offered_it() {
     ];
     let out = run(&argv, &home, &funes_home, &log);
     let transcript = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !out.status.success() && transcript.contains("not authorized to read hf://datasets/tester/funes-memory"),
-        "{transcript}"
-    );
-    assert!(!log.exists(), "setup ran");
-    assert!(!funes_home.join("bound").exists());
+    assert!(out.status.success(), "{transcript}");
+    assert!(transcript.contains("staying local"), "{transcript}");
+    assert!(!funes_home.join("bound").exists(), "host must remain local");
 }
 
 /// A Hub that takes any token for `tester`'s and answers every other request with `refusal`.

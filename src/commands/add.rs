@@ -6,10 +6,9 @@
 use super::bind::{self, Resolved};
 use super::index;
 use crate::agents::registry;
-use crate::hub;
 use crate::inference::EmbeddingModel;
 use crate::memory::dataset::model;
-use crate::memory::{self, Memory, MemoryState, Reachability};
+use crate::memory::{self, Memory, MemoryState};
 use crate::traces::spool;
 use crate::ui::prompt::{ask, confirm};
 use anyhow::{bail, Context, Result};
@@ -21,6 +20,7 @@ use std::path::Path;
 /// does not resolve, a first index declined — leaves the registry as it was: the agent's hooks run
 /// what is installed there.
 pub async fn run(id: &str, memory: Option<&str>, from: Option<&str>) -> Result<()> {
+    crate::config::Config::load()?;
     if !spool::is_id(id) {
         bail!("{id:?} is not an integration id (lowercase [a-z0-9_-])");
     }
@@ -219,8 +219,8 @@ pub(crate) fn confirm_trust(
 
 /// The memory a bare add installs an agent on: the host's. A host from before the binding is
 /// bound as an older funes bound its agents first; one whose agents disagree is `funes bind`'s to
-/// settle. A local host is offered a memory on the Hub, which the add then binds the host to, as
-/// the flag says.
+/// settle. An unbound host stays local by default; users opt into a self-hosted GCS bucket or a
+/// Hugging Face dataset explicitly via `funes bind` or `funes add <agent> <memory>`.
 async fn adopt_host_memory(root: &Path, id: &str) -> Result<(Option<Resolved>, bool)> {
     if let Some(disagreement) = bind::migrate_bindings(root, Some(id)).await? {
         bail!("{disagreement}");
@@ -228,63 +228,13 @@ async fn adopt_host_memory(root: &Path, id: &str) -> Result<(Option<Resolved>, b
     if let Some(memory) = memory::binding()? {
         return Ok((Some(Resolved { memory, created: false }), false));
     }
-    let offered = offer_hub_memory().await?;
-    let binds = offered.is_some();
-    Ok((offered, binds))
-}
-
-/// With no memory named, offer to set one up on the Hub — but only when a token is present and we can
-/// prompt. Suggests `<user>/funes-memory`: use it if it exists, offer to create it if not. Returns the
-/// memory to bind (with whether it was just created), or `None` to stay local.
-async fn offer_hub_memory() -> Result<Option<Resolved>> {
-    let interactive = std::io::stdin().is_terminal();
-    if !hub::has_token() {
-        if interactive {
-            eprintln!("staying local — set HF_TOKEN (or run `hf auth login`) and re-run `funes add …` to sync across machines or a team.");
-        }
-        return Ok(None);
+    if std::io::stdin().is_terminal() {
+        eprintln!(
+            "staying local — sync anytime with `funes bind gs://<bucket>/<prefix>` (GCP GCS) \
+             or `funes bind <user|org>/funes-memory` (Hugging Face Hub)."
+        );
     }
-    // A scripted (non-interactive) add can't prompt, so it stays local unless a memory was named.
-    if !interactive
-        || !confirm(
-            "Push your memory to a Hugging Face dataset, so it follows you across machines? [Y/n] ",
-            true,
-        )
-    {
-        return Ok(None);
-    }
-    let user = match hub::whoami().await {
-        Ok(u) => u,
-        Err(e) => {
-            eprintln!("couldn't read your Hugging Face identity ({e:#}) — staying local.");
-            return Ok(None);
-        }
-    };
-    let memory = format!("{user}/funes-memory");
-    let uri = format!("hf://datasets/{memory}");
-    match memory::remote_reachability(&uri).await {
-        Reachability::Ok => {
-            Ok(confirm(&format!("Use your memory {memory}? [Y/n] "), true)
-                .then_some(Resolved { memory, created: false }))
-        }
-        Reachability::Offline => {
-            eprintln!("can't reach the Hub right now — staying local; re-run when you're online.");
-            Ok(None)
-        }
-        Reachability::Unauthorized => Err(Memory::parse(&uri).unauthorized_error()),
-        Reachability::Missing => {
-            if confirm(
-                &format!("Create {memory} as a private dataset for your memory? [Y/n] "),
-                true,
-            ) {
-                hub::create_dataset_repo(&user, "funes-memory").await?;
-                eprintln!("created {memory} as a private dataset.");
-                Ok(Some(Resolved { memory, created: true }))
-            } else {
-                Ok(None)
-            }
-        }
-    }
+    Ok((None, false))
 }
 
 /// `funes add <agent> [memory]`: bootstrap the one-time steps the hooks can't do unattended,

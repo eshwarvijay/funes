@@ -31,16 +31,27 @@ use anyhow::{anyhow, Context, Result};
 use hf_hub::HFError;
 use lance::dataset::Dataset;
 
+use crate::config;
+use crate::gcs::{self, ProbeStatus};
 use crate::home;
 use crate::hub::{client, hf_token, is_offline_error, is_remote_shorthand, parse_hf};
 use dataset::DIM;
 
-/// A memory to recall from: a local Lance directory or a remote dataset on the HF Hub.
+/// Which remote cloud backend hosts a [`Memory::Remote`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteBackend {
+    /// A Hugging Face Hub dataset repo (`hf://datasets/<org>/<repo>`).
+    HuggingFace,
+    /// A Google Cloud Storage bucket/prefix (`gs://<bucket>[/<prefix>]`).
+    Gcs,
+}
+
+/// A memory to recall from: a local Lance directory or a remote dataset on GCP GCS or the HF Hub.
 #[derive(Debug, Clone)]
 pub enum Memory {
     /// A local Lance memory directory (e.g. `~/.funes/memory`).
     Local { path: PathBuf },
-    /// A remote Lance dataset on the HF Hub, e.g. `hf://datasets/<org>/<repo>`.
+    /// A remote Lance dataset (`gs://<bucket>[/<prefix>]` or `hf://datasets/<org>/<repo>`).
     Remote { uri: String },
 }
 
@@ -55,11 +66,29 @@ impl Memory {
         }
     }
 
-    /// Parse a memory spec: `"local"` → the local memory; an `hf://…` URI or `<org>/<repo>` shorthand
-    /// → a remote; a path (`/`, `.`, `~`, a Windows one, or a bare name) → a local memory there.
+    /// Parse a memory spec: `"local"` → the local memory; a configured `[remotes]` alias in
+    /// `$FUNES_HOME/config.toml` → its target URI; a `gs://…` or `hf://…` URI or `<org>/<repo>`
+    /// shorthand → a remote; a path (`/`, `.`, `~`, a Windows one, or a bare name) → a local
+    /// memory there.
     pub fn parse(spec: &str) -> Self {
+        let trimmed = spec.trim();
+        if trimmed == "local" {
+            Memory::local()
+        } else if let Some(target) = config::resolve_alias(trimmed) {
+            Self::parse_direct(&target)
+        } else {
+            Self::parse_direct(trimmed)
+        }
+    }
+
+    fn parse_direct(spec: &str) -> Self {
         if spec == "local" {
             Memory::local()
+        } else if gcs::is_gcs_uri(spec) {
+            let uri = gcs::parse_gcs(spec)
+                .map(|(b, p)| gcs::format_gcs(&b, &p))
+                .unwrap_or_else(|_| spec.to_string());
+            Memory::Remote { uri }
         } else if spec.starts_with("hf://") {
             Memory::Remote { uri: spec.to_string() }
         } else if is_remote_shorthand(spec) {
@@ -70,6 +99,15 @@ impl Memory {
             Memory::Local {
                 path: PathBuf::from(spec),
             }
+        }
+    }
+
+    /// Which remote backend hosts this memory, or `None` for a local memory.
+    pub fn remote_backend(&self) -> Option<RemoteBackend> {
+        match self {
+            Memory::Local { .. } => None,
+            Memory::Remote { uri } if gcs::is_gcs_uri(uri) => Some(RemoteBackend::Gcs),
+            Memory::Remote { .. } => Some(RemoteBackend::HuggingFace),
         }
     }
 
@@ -97,12 +135,25 @@ impl Memory {
         }
     }
 
-    /// Open the `chunks` dataset for this memory; remote memories stream lazily over `hf://`.
-    /// Rejects a memory whose `vector` dimension isn't funes's `DIM` — a coarse guard, since a
-    /// matching dimension doesn't prove a matching embedding model.
+    /// Open the `chunks` dataset for this memory; remote memories stream lazily over `gs://` or
+    /// `hf://` through their local file-grained read caches. Rejects a memory whose `vector`
+    /// dimension isn't funes's `DIM` — a coarse guard, since a matching dimension doesn't prove a
+    /// matching embedding model.
     pub async fn open(&self) -> Result<Dataset> {
         let ds = match self {
             Memory::Local { path } => dataset::open(&dataset::table_uri(path), HashMap::new()).await?,
+            Memory::Remote { uri } if gcs::is_gcs_uri(uri) => {
+                gcs::parse_gcs(uri)?;
+                let cfg = config::Config::load()?;
+                let opts = gcs::storage_options(&cfg.gcs);
+                let table = dataset::table_uri(uri);
+                if cfg.gcs.cache_enabled() {
+                    let wrapper = remote::gcs::fetch_wrapper(uri)?;
+                    dataset::open_wrapped(&table, opts, wrapper).await?
+                } else {
+                    dataset::open(&table, opts).await?
+                }
+            }
             Memory::Remote { uri } => {
                 let (owner, name, _) = parse_hf(uri)?;
                 let token = hf_token();
@@ -149,8 +200,10 @@ impl Memory {
             Ok(ds) => Ok(MemoryState::Ready(ds)),
             // A gated repo answers `info()` fine and 403s only here, on the file read — so the open
             // is the only place this is knowable. Local paths keep their own error: a
-            // `PermissionDenied` there is a filesystem problem, not the Hub refusing a read.
-            Err(e) if matches!(self, Memory::Remote { .. }) && is_auth_error(&e) => Ok(MemoryState::Unauthorized),
+            // `PermissionDenied` there is a filesystem problem, not the remote refusing a read.
+            Err(e) if self.remote_backend().is_some() && is_auth_error(&e, self.remote_backend()) => {
+                Ok(MemoryState::Unauthorized)
+            }
             Err(e) if dataset_absent(&e) => Ok(MemoryState::Empty),
             Err(e) => Err(e),
         }
@@ -180,13 +233,26 @@ impl Memory {
 /// a command can only stop on, so the state and its wording are named the same thing at the call
 /// site and can't drift apart: `MemoryState::Missing => Err(memory.missing_error())`.
 impl Memory {
-    /// [`MemoryState::Missing`]: the repo isn't on the Hub, and funes never creates it.
+    /// [`MemoryState::Missing`]: the remote repo or bucket doesn't exist, and funes never creates
+    /// it implicitly.
     pub fn missing_error(&self) -> anyhow::Error {
-        anyhow!(
-            "{} doesn't exist on the Hub, and funes won't create it — create the dataset repo \
-             first (https://huggingface.co/new-dataset)",
-            self.label()
-        )
+        match self.remote_backend() {
+            Some(RemoteBackend::Gcs) => {
+                let bucket = gcs::parse_gcs(&self.label())
+                    .map(|(b, _)| b)
+                    .unwrap_or_else(|_| self.label());
+                anyhow!(
+                    "{} doesn't exist in Google Cloud Storage, and funes won't create buckets — \
+                     create it first (`gcloud storage buckets create gs://{bucket}`)",
+                    self.label()
+                )
+            }
+            _ => anyhow!(
+                "{} doesn't exist on the Hub, and funes won't create it — create the dataset repo \
+                 first (https://huggingface.co/new-dataset)",
+                self.label()
+            ),
+        }
     }
 
     /// [`MemoryState::Offline`]: the remote can't be reached right now.
@@ -197,14 +263,22 @@ impl Memory {
         )
     }
 
-    /// [`MemoryState::Unauthorized`]: the Hub refused the read (401/403) — no token, a token
-    /// without access to this dataset, or terms not accepted.
+    /// [`MemoryState::Unauthorized`]: the remote refused the read (401/403) or credentials are
+    /// missing.
     pub fn unauthorized_error(&self) -> anyhow::Error {
-        anyhow!(
-            "not authorized to read {} — set a Hugging Face token with read access to this dataset \
-             (HF_TOKEN, or `hf auth login`), or check the token you have can read it.",
-            self.label()
-        )
+        match self.remote_backend() {
+            Some(RemoteBackend::Gcs) => anyhow!(
+                "not authorized to read {} — authenticate with GCP (`gcloud auth application-default login`, \
+                 set `GOOGLE_APPLICATION_CREDENTIALS`, or set `[gcs].service_account_path` in `~/.funes/config.toml`) \
+                 and ensure your principal has read access (`roles/storage.objectViewer`).",
+                self.label()
+            ),
+            _ => anyhow!(
+                "not authorized to read {} — set a Hugging Face token with read access to this dataset \
+                 (HF_TOKEN, or `hf auth login`), or check the token you have can read it.",
+                self.label()
+            ),
+        }
     }
 
     /// [`MemoryState::Empty`]: there's nothing to read. A remote is one push away from useful; a
@@ -212,6 +286,10 @@ impl Memory {
     /// the read verbs answer with their own onboarding line.)
     pub fn empty_error(&self) -> anyhow::Error {
         match self {
+            Memory::Remote { uri } if gcs::is_gcs_uri(uri) => anyhow!(
+                "{uri} exists in Google Cloud Storage but holds no index yet — `funes push {uri}` \
+                 to publish your local index there, or drop `--memory` to read your local memory"
+            ),
             Memory::Remote { uri } => anyhow!(
                 "{uri} exists on the Hub but holds no index yet — `funes push {uri}` to publish \
                  your local index there, or drop `--memory` to read your local memory"
@@ -239,10 +317,11 @@ pub enum MemoryState {
     Unauthorized,
 }
 
-/// True if `e` is the Hub refusing a remote read on auth (401/403). lance has no typed auth variant
-/// — it buries an opendal `PermissionDenied` (with the HTTP status) in an `IO` error — so match the
-/// chain's text.
-fn is_auth_error(e: &anyhow::Error) -> bool {
+/// True if `e` is a remote store refusing a read on auth (401/403) or missing credentials.
+fn is_auth_error(e: &anyhow::Error, backend: Option<RemoteBackend>) -> bool {
+    if backend == Some(RemoteBackend::Gcs) && gcs::is_auth_error(e) {
+        return true;
+    }
     e.chain().any(|c| {
         let s = c.to_string();
         s.contains("PermissionDenied") || s.contains("status: 401") || s.contains("status: 403")
@@ -266,11 +345,20 @@ pub enum Reachability {
     Unauthorized,
 }
 
-/// Probe the remote dataset repo at `uri`. Only the repo is asked about: a refusal past it, a gated
-/// file or a commit with a read-only token, is the open's or the commit's to report.
+/// Probe the remote target at `uri` (a GCS bucket/prefix or an HF dataset repo). Only the bucket
+/// or repo is asked about: a refusal past it is the open's or commit's to report.
 pub async fn remote_reachability(uri: &str) -> Reachability {
+    if gcs::is_gcs_uri(uri) {
+        let cfg = config::Config::load().unwrap_or_default();
+        return match gcs::probe(uri, &cfg.gcs).await {
+            ProbeStatus::Ok => Reachability::Ok,
+            ProbeStatus::Missing => Reachability::Missing,
+            ProbeStatus::Unauthorized => Reachability::Unauthorized,
+            ProbeStatus::Offline => Reachability::Offline,
+        };
+    }
     let Ok((owner, name, _)) = parse_hf(uri) else {
-        return Reachability::Ok; // not an hf:// dataset URI — let the open/commit report the real error
+        return Reachability::Ok; // not a remote URI we probe — let open/commit report the real error
     };
     // No retries: this is a reachability check, so one failed request already means offline.
     let repo = match client(hf_token().as_deref(), false) {
@@ -288,7 +376,7 @@ pub async fn remote_reachability(uri: &str) -> Reachability {
 }
 
 /// Whether a [`Memory::open`] failure means the dataset does not exist (a missing table in an
-/// otherwise-reachable repo) — as opposed to one that exists but can't be read (a
+/// otherwise-reachable bucket or repo) — as opposed to one that exists but can't be read (a
 /// [`check_compat`] rejection, a transport failure). Callers must treat only the former as
 /// "empty": mistaking an unreadable memory for an absent one turns a mixed-version teammate's
 /// push into a first publish over live data.
@@ -299,6 +387,9 @@ fn dataset_absent(err: &anyhow::Error) -> bool {
         }
         if let Some(lance) = cause.downcast_ref::<lance::Error>() {
             return matches!(lance, lance::Error::DatasetNotFound { .. });
+        }
+        if let Some(os) = cause.downcast_ref::<object_store::Error>() {
+            return matches!(os, object_store::Error::NotFound { .. });
         }
         false
     })
@@ -406,16 +497,25 @@ mod tests {
             "LanceError(IO): Generic PermissionDenied error: PermissionDenied (permanent) at list, \
              response: status: 401"
         );
-        assert!(is_auth_error(&err));
+        assert!(is_auth_error(&err, Some(RemoteBackend::HuggingFace)));
+        assert!(is_auth_error(&err, Some(RemoteBackend::Gcs)));
     }
 
     #[test]
     fn unrelated_error_is_not_auth_error() {
-        assert!(!is_auth_error(&anyhow::anyhow!("some other failure")));
-        // a missing-dataset error must not be misread as auth
-        assert!(!is_auth_error(&anyhow::anyhow!(
-            "LanceError: DatasetNotFound, no such file"
-        )));
+        assert!(!is_auth_error(
+            &anyhow::anyhow!("some other failure"),
+            Some(RemoteBackend::HuggingFace)
+        ));
+        assert!(!is_auth_error(
+            &anyhow::anyhow!("some other failure"),
+            Some(RemoteBackend::Gcs)
+        ));
+        // a missing-dataset error must not be misread as auth, even if the bucket name holds "403"
+        assert!(!is_auth_error(
+            &anyhow::anyhow!("LanceError: DatasetNotFound, gs://team-403/chunks.lance"),
+            Some(RemoteBackend::Gcs)
+        ));
     }
 
     #[tokio::test]
@@ -459,6 +559,24 @@ mod tests {
             Memory::Remote { uri } => assert_eq!(uri, "hf://datasets/acme/kb"),
             _ => panic!("expected remote from shorthand"),
         }
+        // gs:// URI parses as a GCS remote with trailing slashes normalized
+        match Memory::parse("gs://acme-team-bucket/funes/backend/") {
+            Memory::Remote { uri } => {
+                assert_eq!(uri, "gs://acme-team-bucket/funes/backend");
+                assert_eq!(Memory::parse(&uri).remote_backend(), Some(RemoteBackend::Gcs));
+            }
+            _ => panic!("expected GCS remote"),
+        }
+        let gcs_mem = Memory::parse("gs://acme-team-bucket/mem");
+        assert!(gcs_mem
+            .missing_error()
+            .to_string()
+            .contains("gcloud storage buckets create"));
+        assert!(gcs_mem
+            .unauthorized_error()
+            .to_string()
+            .contains("application-default login"));
+        assert!(gcs_mem.empty_error().to_string().contains("Google Cloud Storage"));
     }
 
     #[tokio::test]

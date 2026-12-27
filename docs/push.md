@@ -1,20 +1,23 @@
 # Publishing and sharing
 
 Your local memory is a [Lance](https://lancedb.github.io/lance/) dataset, and it shares the way a
-dataset does: publish it to a Hugging Face **dataset repo you own** and any machine, teammate — or
-anyone, if you make it public — recalls from it with one flag. The Hub is a tier you opt into; you
-never need it to use funes locally.
+dataset does: publish it either to a **private Google Cloud Storage bucket** (`gs://<bucket>/<prefix>`,
+see [gcs.md](gcs.md)) inside your own GCP project or to a **Hugging Face dataset repo you own**
+(`<user|org>/funes-memory`). Both remote tiers are strictly opt-in; you never need a remote to use
+funes locally.
 
 ```bash
-funes push <user|org>/funes-memory                   # publish your local memory's new chunks there
-funes recall "..." --memory <user|org>/funes-memory   # read it back from anywhere (see recall.md)
+funes push gs://<bucket>/funes-memory                # publish to your own GCP GCS bucket
+funes push <user|org>/funes-memory                   # or publish to a Hugging Face dataset repo
+funes recall "..." --memory gs://<bucket>/funes-memory
 ```
 
 ## `funes push`
 
 `funes push <memory>` uploads the embedded chunks your local memory has that the remote doesn't.
 Chunks awaiting embedding stay local; after indexing fills their vectors, the next push includes
-them. The memory is an `<org>/<repo>` shorthand or a full `hf://…` URI.
+them. The memory is a `gs://<bucket>[/<prefix>]` URI, an `<org>/<repo>` shorthand, a full `hf://…`
+URI, or a `[remotes]` alias in `~/.funes/config.toml`.
 
 On its **first publish**, push also writes the repo's dataset card — what a funes memory is, how to
 recall from it, live stats — tagged [`funes`](https://huggingface.co/datasets?other=funes) so every

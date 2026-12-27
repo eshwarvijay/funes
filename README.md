@@ -92,25 +92,29 @@ Models work the same way. funes runs pinned local embedding and reranking models
 model of its own: you reason with whatever your agent uses — through **pi**, any local model or one
 served through the Hugging Face router. Switch models between sessions and the memory doesn't move.
 
-## Your memory on the Hub
+## Your memory on your cloud (GCP GCS) or the Hub
 
-Your local memory is a dataset, and it shares the way one does: publish it to a Hugging Face
-**dataset** repo you own and it becomes an artifact on the Hub like any model or dataset — owned by
-your account or org, gated by your token, readable by whoever you say. Not just the code of a
-project, but the *process* behind it — the decisions, dead ends, and rationale — becomes something
-an agent can recall.
+`funes` is **local by default** (`~/.funes/memory`). When you want to sync across machines or share
+a memory with teammates, choose either remote backend—configured locally per developer under
+`~/.funes/`:
 
-Dataset repositories created by funes are **private by default**. Existing repositories retain their
-current visibility, and making a funes-created memory public is a deliberate change on the Hub.
+- **Self-hosted Google Cloud Storage (`gs://<bucket>/<prefix>`)** — keep all data inside your own
+  GCP project with IAM access control, native conditional-put concurrency, and local file-grained
+  read caching ([docs/gcs.md](docs/gcs.md)):
+  ```bash
+  funes config set-remote team gs://<your-bucket>/funes-memory
+  funes bind team
+  funes push team
+  ```
+- **Hugging Face Hub (`<user|org>/funes-memory`)** — publish as a private Hugging Face dataset repo:
+  ```bash
+  funes push <user|org>/funes-memory                    # publish your local memory's new chunks
+  funes recall "..." --memory <user|org>/funes-memory   # read any remote memory for one call
+  ```
 
-Bind your host to a memory, `funes bind <user|org>/funes-memory` or the memory named when you add
-an agent, and every agent recalls from it and keeps it current on its own; or run the two commands
-directly:
-
-```bash
-funes push <user|org>/funes-memory                    # publish your local memory's new chunks
-funes recall "..." --memory <user|org>/funes-memory   # read any remote memory for one call
-```
+Publishing to **either** backend passes through the same always-on, fail-closed TruffleHog secret
+gate. Dataset repositories created on the Hub are **private by default**; GCS buckets are never
+auto-created by funes so region, IAM, and KMS remain under your GCP admin's control.
 
 That second form is how you read **someone else's** published memory on a topic, without touching
 your own setup. Publishing is guarded: an always-on gate redacts credentials from what it publishes,
@@ -140,11 +144,12 @@ workflow-oriented [documentation index](docs/README.md) for the complete guides.
 | Command | Docs |
 | --- | --- |
 | `funes add <agent> [memory]` / `funes bind <memory>` / `funes remove <agent>` / `funes mcp [memory]` | [docs/add.md](docs/add.md) — supported agents, integration lifecycle, memory binding, generic MCP clients, and hooks |
+| `funes config init` / `show` / `set-remote` / `rm-remote` | [docs/configuration.md](docs/configuration.md) & [docs/gcs.md](docs/gcs.md) — local `~/.funes/config.toml` remote aliases and self-hosted GCP GCS options |
 | `funes index [path]` / `funes compact [memory]` | [docs/index.md](docs/index.md) — build/update the memory and compact it; sources, incremental, flags |
 | `funes recall "…"` / `funes get …` | [docs/recall.md](docs/recall.md) — recall passages and drill into them |
 | `funes sessions` / `funes sketch …` / `funes scan …` | [docs/sessions.md](docs/sessions.md) — list sessions, digest one, find a literal in one |
 | `funes ask <agent> "…"` | [docs/ask.md](docs/ask.md) — borrow an agent for a grounded answer |
-| `funes push <memory>` (+ `scrub`, `status`) | [docs/push.md](docs/push.md) — publish and share a memory |
+| `funes push <memory>` (+ `scrub`, `status`) | [docs/push.md](docs/push.md) & [docs/gcs.md](docs/gcs.md) — publish and share a memory (self-hosted GCP GCS or HF Hub) |
 | `funes export <dir>` | [docs/export.md](docs/export.md) — export sessions as ATIF trajectory files |
 | `funes update` | [installation and updating](#get-funes) — replace the installed binary with a verified release, and update the agent integrations |
 
