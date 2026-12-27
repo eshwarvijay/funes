@@ -67,7 +67,11 @@ fn push_coverage(by_session: &HashMap<String, Vec<String>>, pushed_ids: &HashSet
 
 pub(crate) async fn local_push_coverage(local: &Dataset, memory_uri: &str) -> Option<PushCoverage> {
     let pushed_ids = receipt::load(memory_uri)?;
-    let by_session = dataset::ids_by_session(local).await.ok()?;
+    let repo_scope = Config::load().ok().and_then(|c| c.repo_for_remote(memory_uri));
+    let by_session = match repo_scope.as_deref() {
+        Some(r) => dataset::ids_by_session_for_repo(local, r).await.ok()?,
+        None => dataset::ids_by_session(local).await.ok()?,
+    };
     let mut coverage = push_coverage(&by_session, &pushed_ids);
     if coverage.pending > 0 {
         let pending: HashSet<String> = by_session
@@ -138,16 +142,32 @@ impl From<String> for Pushed {
 }
 
 /// Why a target holds none of the chunks a push would publish, as far as the comparison can tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disjoint {
     /// `--sessions` named sessions the target lacks entirely.
     Selection { sessions: usize },
+    /// `--repo` / `--current-repo` selected one repository whose chunks the target lacks.
+    Repo { repo: String },
     /// The target has no rows yet.
     FirstPublish,
     /// The target has rows, none from this host.
     NewHost { remote_chunks: usize },
     /// The target has rows and held chunks from this host before, yet shares nothing with it now.
     Unexplained { remote_chunks: usize },
+}
+
+/// Optional scoping filters for [`run_scoped`] / [`run_push_scoped`].
+#[derive(Debug, Clone, Default)]
+pub struct PushScope {
+    /// Restrict candidate chunks to this `owner/name` repository.
+    pub repo: Option<String>,
+    /// Resolve `repo` from the current working directory's git `origin` remote.
+    pub current_repo: bool,
+    /// Explicitly allow pushing chunks across all local repositories even when `[repo_remotes]`
+    /// is configured in `$FUNES_HOME/config.toml`.
+    pub all_repos: bool,
+    /// Restrict candidate chunks to these session ids.
+    pub sessions: Vec<String>,
 }
 
 /// How a push handles a target that holds none of the chunks it would publish.
@@ -174,6 +194,7 @@ fn disjoint(
     publishable: usize,
     to_push: usize,
     sessions: usize,
+    repo: Option<&str>,
     remote_chunks: usize,
     known_host: bool,
 ) -> Option<Disjoint> {
@@ -182,6 +203,8 @@ fn disjoint(
     }
     Some(if sessions > 0 {
         Disjoint::Selection { sessions }
+    } else if let Some(r) = repo {
+        Disjoint::Repo { repo: r.to_string() }
     } else if remote_chunks == 0 {
         Disjoint::FirstPublish
     } else if !known_host {
@@ -209,24 +232,75 @@ fn named_ids(by_session: &HashMap<String, Vec<String>>, sessions: &[String]) -> 
     Ok(sessions.iter().flat_map(|s| by_session[s].iter().cloned()).collect())
 }
 
-/// `funes push`: publish to the memory `spec` names. Unless `yes`, a memory that holds none of the
-/// chunks to publish is confirmed at a terminal first, and refused off one.
-pub async fn run(spec: &str, compact: bool, yes: bool, sessions: &[String]) -> Result<Pushed> {
-    Config::load()?;
+/// `funes push`: publish to the memory `spec` names (or the remote mapped in `[repo_remotes]`
+/// when `spec` is omitted and `--repo` / `--current-repo` is set). Unless `yes`, a memory that
+/// holds none of the chunks to publish is confirmed at a terminal first, and refused off one.
+pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope: PushScope) -> Result<Pushed> {
+    let cfg = Config::load()?;
+    if scope.current_repo {
+        if scope.repo.is_some() {
+            bail!("pass either `--repo` or `--current-repo`, not both");
+        }
+        let cwd = std::env::current_dir()?;
+        let cwd_str = cwd.to_string_lossy();
+        let detected = crate::traces::repo::origin_of_cwd(&cwd_str).ok_or_else(|| {
+            anyhow!(
+                "`--current-repo` requires running inside a git checkout with an `origin` remote \
+                 (or a single unambiguous remote)"
+            )
+        })?;
+        scope.repo = Some(detected);
+    }
+    if let Some(r) = &scope.repo {
+        crate::traces::repo::validate_repo(r)?;
+    }
+
+    let resolved_spec = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            let repo = scope.repo.as_deref().ok_or_else(|| {
+                anyhow!(
+                    "missing push target MEMORY — pass a remote URI/alias, or pass `--current-repo` / \
+                     `--repo <owner/name>` with `[repo_remotes]` configured in ~/.funes/config.toml"
+                )
+            })?;
+            cfg.resolve_repo_remote(repo).ok_or_else(|| {
+                anyhow!(
+                    "no `[repo_remotes]` entry for {repo:?} in ~/.funes/config.toml — add one with \
+                     `funes config set-repo {repo} <remote-uri-or-alias>`"
+                )
+            })?
+        }
+    };
+
     let confirm = if yes {
         Confirm::Yes
     } else {
         Confirm::Ask(prompt_new_memory)
     };
-    run_push(Memory::parse(spec), compact, confirm, sessions)
+    run_push_scoped(Memory::parse(&resolved_spec), compact, confirm, scope)
         .await
         .map_err(|e| {
             if remote::is_read_only(&e) {
-                read_only_error(spec)
+                read_only_error(&resolved_spec)
             } else {
                 e
             }
         })
+}
+
+/// Backward-compatible entry point for callers naming a memory and optional session ids.
+pub async fn run(spec: &str, compact: bool, yes: bool, sessions: &[String]) -> Result<Pushed> {
+    run_scoped(
+        Some(spec),
+        compact,
+        yes,
+        PushScope {
+            sessions: sessions.to_vec(),
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// The error for credentials the remote lets read `label` but not write to.
@@ -248,17 +322,20 @@ pub(crate) fn read_only_error(label: &str) -> anyhow::Error {
 /// must be re-run with `--yes`.
 pub(crate) fn prompt_new_memory(label: &str, chunks: usize, why: Disjoint) -> bool {
     if !std::io::stdin().is_terminal() {
-        eprintln!("{}", disjoint_refusal(label, chunks, why));
+        eprintln!("{}", disjoint_refusal(label, chunks, &why));
         return false;
     }
-    confirm(&disjoint_prompt(label, chunks, why), false)
+    confirm(&disjoint_prompt(label, chunks, &why), false)
 }
 
 /// What the push found about the target and the chunks to publish, in the words of that case.
-fn disjoint_finding(label: &str, chunks: usize, why: Disjoint) -> String {
+fn disjoint_finding(label: &str, chunks: usize, why: &Disjoint) -> String {
     match why {
         Disjoint::Selection { sessions } => {
             format!("{label} holds none of the {chunks} chunk(s) of the {sessions} named session(s)")
+        }
+        Disjoint::Repo { repo } => {
+            format!("{label} holds none of the {chunks} chunk(s) for repository {repo}")
         }
         Disjoint::FirstPublish => {
             format!("{label} is empty, so these {chunks} chunk(s) would be its first publish")
@@ -274,9 +351,9 @@ fn disjoint_finding(label: &str, chunks: usize, why: Disjoint) -> String {
 }
 
 /// The question put to the user at a terminal: the finding, then a question that fits it.
-fn disjoint_prompt(label: &str, chunks: usize, why: Disjoint) -> String {
+fn disjoint_prompt(label: &str, chunks: usize, why: &Disjoint) -> String {
     let question = match why {
-        Disjoint::Selection { .. } => "Publish them?",
+        Disjoint::Selection { .. } | Disjoint::Repo { .. } => "Publish them?",
         Disjoint::FirstPublish => "Publish?",
         Disjoint::NewHost { .. } | Disjoint::Unexplained { .. } => "Publish anyway?",
     };
@@ -284,7 +361,7 @@ fn disjoint_prompt(label: &str, chunks: usize, why: Disjoint) -> String {
 }
 
 /// The refusal off a terminal, where no question can be asked.
-fn disjoint_refusal(label: &str, chunks: usize, why: Disjoint) -> String {
+fn disjoint_refusal(label: &str, chunks: usize, why: &Disjoint) -> String {
     format!(
         "refusing to push: {}. Re-run with `--yes` to confirm.",
         disjoint_finding(label, chunks, why)
@@ -300,6 +377,27 @@ fn disjoint_refusal(label: &str, chunks: usize, why: Disjoint) -> String {
 /// `sessions`, when non-empty, restricts candidates to those sessions' embedded chunks.
 /// Empty publishes all embedded chunks the local memory holds that the remote does not.
 pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions: &[String]) -> Result<Pushed> {
+    run_push_scoped(
+        target,
+        compact,
+        confirm,
+        PushScope {
+            sessions: sessions.to_vec(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Publish the local memory's new embedded chunks to `target`, optionally scoped by `scope`
+/// (`--repo`, `--sessions`, `--all-repos`).
+pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, scope: PushScope) -> Result<Pushed> {
+    let sessions = &scope.sessions;
+    let repo_filter = scope.repo.as_deref();
+    if let Some(r) = repo_filter {
+        crate::traces::repo::validate_repo(r)?;
+    }
+
     let uri = match &target {
         Memory::Remote { uri } => uri.clone(),
         Memory::Local { .. } => {
@@ -309,6 +407,20 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
             )
         }
     };
+
+    let cfg = Config::load()?;
+    // Fail-closed cross-repo guard: if this remote is mapped to one repository in `[repo_remotes]`,
+    // refuse an unfiltered push unless explicitly scoped or opted in via `--all-repos`.
+    if repo_filter.is_none() && sessions.is_empty() && !scope.all_repos {
+        if let Some(mapped_repo) = cfg.repo_for_remote(&uri) {
+            bail!(
+                "refusing unfiltered push to repo-scoped remote {} (mapped to {mapped_repo} in \
+                 `[repo_remotes]`) — pass `--repo {mapped_repo}`, `--current-repo`, `--sessions`, \
+                 or `--all-repos`",
+                target.label()
+            );
+        }
+    }
 
     // A push's delta is only valid against the head it read, so a concurrent one republishes those rows.
     let Some(_push_lock) = lock::try_lock_file(&receipt::push_lock_path(&uri))? else {
@@ -357,6 +469,20 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
         same_model(&local, ds, &target.label())?;
     }
 
+    // Second half of fail-closed cross-repo guard: when `[repo_remotes]` is configured on a
+    // multi-repo laptop, refuse an unfiltered push that would mix multiple repos into one remote.
+    if repo_filter.is_none() && sessions.is_empty() && !scope.all_repos && !cfg.repo_remotes.is_empty() {
+        let repos = dataset::distinct_repos(&local).await?;
+        if repos.len() > 1 {
+            bail!(
+                "refusing unfiltered push: local memory holds embedded sessions from {} repositories \
+                 and `[repo_remotes]` is configured — pass `--repo <owner/name>`, `--current-repo`, \
+                 `--sessions`, or `--all-repos`",
+                repos.len()
+            );
+        }
+    }
+
     eprintln!("comparing local and remote indexes…");
     let remote_ids = match &remote {
         Some(ds) => dataset::ids(ds, None).await?,
@@ -364,15 +490,19 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
     };
     let first_publish = remote.is_none();
 
-    // 2. The local side. Named sessions are the selection outright: the caller has said what to
-    // publish. Otherwise everything local is a candidate, and the remote's own ids decide what of
-    // it is new.
-    let candidates = if sessions.is_empty() {
+    // 2. The local side. Restrict by `--repo` and/or `--sessions` when specified; otherwise
+    // everything local is a candidate, and the remote's own ids decide what of it is new.
+    let mut candidates = if sessions.is_empty() {
         dataset::ids(&local, None).await?
     } else {
         eprintln!("publishing {} named session(s)", sessions.len());
         named_ids(&dataset::ids_by_session(&local).await?, sessions)?
     };
+    if let Some(repo) = repo_filter {
+        eprintln!("filtering local chunks to repository {repo}");
+        let repo_ids = dataset::ids_for_repo(&local, repo).await?;
+        candidates.retain(|id| repo_ids.contains(id));
+    }
     let publishable: HashSet<String> = candidates.intersection(&embedded_ids(&local).await?).cloned().collect();
     let to_push: HashSet<String> = publishable.difference(&remote_ids).cloned().collect();
 
@@ -400,6 +530,7 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
         publishable.len(),
         to_push.len(),
         sessions.len(),
+        repo_filter,
         remote_ids.len(),
         known_host,
     ) {
@@ -417,9 +548,9 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
 
     // 4. Rows, then redact the secrets they hold.
     let model = dataset::embedding_model(&local)?;
-    // Only a first publish with nothing named ships the whole memory; anything else, `to_push`
-    // is the answer — including a first publish of a selection.
-    let batches = if first_publish && sessions.is_empty() {
+    // Only an unfiltered first publish ships the whole memory; any `--sessions` or `--repo`
+    // selection MUST take strictly `to_push` so unrelated repos never leak into a new remote.
+    let batches = if first_publish && sessions.is_empty() && repo_filter.is_none() {
         all_rows(&local).await?
     } else {
         rows_with_ids(&local, &to_push).await?
@@ -496,12 +627,16 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
         .into());
     }
 
-    // 6. Append the data and commit it, retrying against a fresh head if a concurrent push moved it
-    // (each attempt re-appends onto the new manifest — the data commit is small, so this is cheap).
-    eprintln!("uploading {n_chunks} chunk(s) to {}…", target.label());
+    // 6. Append the data and commit it, retrying against a fresh head if a concurrent push moved it.
+    // On conflict, refresh remote ids and drop any rows another teammate already committed (such as
+    // identical deterministic audit chunks) so retries never create duplicate chunk ids.
+    let mut pending_batches = batches;
+    let mut pending_chunks = n_chunks;
+    let mut pending_message = message;
+    eprintln!("uploading {pending_chunks} chunk(s) to {}…", target.label());
     let mut attempts = 0u32;
     let (oid, unindexed, text_indexed) = loop {
-        let attempt = remote::append_to(&w, batches.clone(), model, message.clone(), &extra).await?;
+        let attempt = remote::append_to(&w, pending_batches.clone(), model, pending_message.clone(), &extra).await?;
         match attempt {
             Appended::Committed {
                 oid,
@@ -516,11 +651,29 @@ pub async fn run_push(target: Memory, compact: bool, confirm: Confirm, sessions:
                         remote::MAX_COMMIT_RETRIES
                     );
                 }
+                if let Ok(MemoryState::Ready(fresh)) = target.state().await {
+                    if let Ok(fresh_ids) = dataset::ids(&fresh, None).await {
+                        pending_batches = dataset::filter_out_ids(pending_batches, &fresh_ids)?;
+                        pending_chunks = pending_batches.iter().map(|b| b.num_rows()).sum();
+                        if pending_chunks == 0 {
+                            receipt::record(&uri, &pushed_ids)?;
+                            return Ok(format!(
+                                "{}: already up to date ({} chunks)\n{}{}",
+                                target.label(),
+                                fresh_ids.len(),
+                                redacted.note(),
+                                held.warning()
+                            )
+                            .into());
+                        }
+                        pending_message = format!("funes push: +{pending_chunks} chunks");
+                    }
+                }
             }
         }
     };
     receipt::record(&uri, &pushed_ids)?;
-    let mut out = format!("{}: pushed {n_chunks} chunks (commit {oid})\n", target.label());
+    let mut out = format!("{}: pushed {pending_chunks} chunks (commit {oid})\n", target.label());
     out.push_str(&card_note);
 
     // 7. Compact in separate commits: forced (retried until it lands), or best-effort (one shot,
@@ -764,23 +917,33 @@ mod tests {
     fn the_push_prompt_says_which_case_it_found() {
         let label = "hf://datasets/acme/memory";
         assert_eq!(
-            disjoint_prompt(label, 1339, Disjoint::Selection { sessions: 3 }),
+            disjoint_prompt(label, 1339, &Disjoint::Selection { sessions: 3 }),
             "hf://datasets/acme/memory holds none of the 1339 chunk(s) of the 3 named session(s). Publish them? [y/N] "
         );
         assert_eq!(
-            disjoint_prompt(label, 40, Disjoint::FirstPublish),
+            disjoint_prompt(
+                label,
+                42,
+                &Disjoint::Repo {
+                    repo: "acme/app".to_string()
+                }
+            ),
+            "hf://datasets/acme/memory holds none of the 42 chunk(s) for repository acme/app. Publish them? [y/N] "
+        );
+        assert_eq!(
+            disjoint_prompt(label, 40, &Disjoint::FirstPublish),
             "hf://datasets/acme/memory is empty, so these 40 chunk(s) would be its first publish. Publish? [y/N] "
         );
         assert_eq!(
-            disjoint_prompt(label, 40, Disjoint::NewHost { remote_chunks: 67339 }),
+            disjoint_prompt(label, 40, &Disjoint::NewHost { remote_chunks: 67339 }),
             "hf://datasets/acme/memory holds 67339 chunk(s), none from this host: a new host of yours. Publish anyway? [y/N] "
         );
         assert_eq!(
-            disjoint_prompt(label, 40, Disjoint::Unexplained { remote_chunks: 67339 }),
+            disjoint_prompt(label, 40, &Disjoint::Unexplained { remote_chunks: 67339 }),
             "hf://datasets/acme/memory holds 67339 chunk(s) and none of the 40 to publish, although it held chunks from this host before: check that it is the right memory. Publish anyway? [y/N] "
         );
         assert_eq!(
-            disjoint_refusal(label, 1339, Disjoint::Selection { sessions: 3 }),
+            disjoint_refusal(label, 1339, &Disjoint::Selection { sessions: 3 }),
             "refusing to push: hf://datasets/acme/memory holds none of the 1339 chunk(s) of the 3 named session(s). Re-run with `--yes` to confirm."
         );
     }
@@ -788,31 +951,44 @@ mod tests {
     #[test]
     fn a_push_asks_only_when_the_overlap_is_empty_and_there_is_work() {
         // Some overlap (fewer to push than there are to publish): no prompt, it's a memory you add to.
-        assert_eq!(disjoint(5, 3, 0, 100, true), None);
+        assert_eq!(disjoint(5, 3, 0, None, 100, true), None);
         // Nothing to push (up to date, or a compaction-only run): never a prompt, even with no overlap.
-        assert_eq!(disjoint(5, 0, 0, 0, false), None);
-        assert_eq!(disjoint(0, 0, 0, 0, false), None);
+        assert_eq!(disjoint(5, 0, 0, None, 0, false), None);
+        assert_eq!(disjoint(0, 0, 0, None, 0, false), None);
         // Every chunk to publish is new to the remote: a prompt, whatever the case.
-        assert!(disjoint(5, 5, 0, 0, false).is_some());
-        assert!(disjoint(1, 1, 0, 100, true).is_some());
+        assert!(disjoint(5, 5, 0, None, 0, false).is_some());
+        assert!(disjoint(1, 1, 0, None, 100, true).is_some());
     }
 
     #[test]
     fn disjoint_names_the_case_the_comparison_found() {
         // Named sessions the remote lacks: the selection is the reason, whatever the remote holds.
-        assert_eq!(disjoint(5, 5, 3, 100, true), Some(Disjoint::Selection { sessions: 3 }));
-        assert_eq!(disjoint(5, 5, 1, 0, false), Some(Disjoint::Selection { sessions: 1 }));
+        assert_eq!(
+            disjoint(5, 5, 3, None, 100, true),
+            Some(Disjoint::Selection { sessions: 3 })
+        );
+        assert_eq!(
+            disjoint(5, 5, 1, None, 0, false),
+            Some(Disjoint::Selection { sessions: 1 })
+        );
+        // Repo-filtered push: reports the repo selection cleanly.
+        assert_eq!(
+            disjoint(5, 5, 0, Some("acme/app"), 100, true),
+            Some(Disjoint::Repo {
+                repo: "acme/app".to_string()
+            })
+        );
         // An empty remote: a first publish.
-        assert_eq!(disjoint(5, 5, 0, 0, false), Some(Disjoint::FirstPublish));
-        assert_eq!(disjoint(5, 5, 0, 0, true), Some(Disjoint::FirstPublish));
+        assert_eq!(disjoint(5, 5, 0, None, 0, false), Some(Disjoint::FirstPublish));
+        assert_eq!(disjoint(5, 5, 0, None, 0, true), Some(Disjoint::FirstPublish));
         // A remote with rows this host never compared against: a new host.
         assert_eq!(
-            disjoint(5, 5, 0, 100, false),
+            disjoint(5, 5, 0, None, 100, false),
             Some(Disjoint::NewHost { remote_chunks: 100 })
         );
         // A remote with rows that held chunks from this host before, sharing nothing: the one to check.
         assert_eq!(
-            disjoint(5, 5, 0, 100, true),
+            disjoint(5, 5, 0, None, 100, true),
             Some(Disjoint::Unexplained { remote_chunks: 100 })
         );
     }

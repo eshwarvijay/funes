@@ -21,8 +21,10 @@ pub fn init(force: bool) -> Result<String> {
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        config::set_private_dir_perms(parent);
     }
     std::fs::write(&path, STARTER_TEMPLATE).with_context(|| format!("writing {}", path.display()))?;
+    config::set_private_file_perms(&path);
     Ok(format!("wrote starter config to {}\n", path.display()))
 }
 
@@ -74,6 +76,22 @@ pub fn show() -> Result<String> {
             let _ = writeln!(out, "  {name} = {uri}");
         }
     }
+
+    let _ = writeln!(out, "\n[repo_remotes]");
+    if cfg.repo_remotes.is_empty() {
+        let _ = writeln!(
+            out,
+            "  (none — add one with `funes config set-repo <owner/name> <uri-or-alias>`)"
+        );
+    } else {
+        for (repo, target) in &cfg.repo_remotes {
+            if let Some(resolved) = cfg.remotes.get(target.trim()) {
+                let _ = writeln!(out, "  {repo} = {target} -> {resolved}");
+            } else {
+                let _ = writeln!(out, "  {repo} = {target}");
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -98,9 +116,52 @@ pub fn set_remote(name: &str, uri: &str) -> Result<String> {
 pub fn rm_remote(name: &str) -> Result<String> {
     let name = name.trim();
     let mut cfg = Config::load()?;
+    let refs = cfg.repos_referencing_alias(name);
+    if !refs.is_empty() {
+        bail!(
+            "cannot remove remote alias {name:?}: still referenced by `[repo_remotes]` ({}) — \
+             remove or update those entries with `funes config rm-repo` first",
+            refs.join(", ")
+        );
+    }
     let Some(removed) = cfg.remotes.remove(name) else {
         bail!("no remote alias {name:?} in {}", home::config_file().display());
     };
     cfg.save()?;
     Ok(format!("removed remote {name} ({removed})\n"))
+}
+
+/// Add or update a per-repository remote mapping in `$FUNES_HOME/config.toml`.
+pub fn set_repo(repo: &str, target: &str) -> Result<String> {
+    let repo = crate::traces::repo::validate_repo(repo)?.to_string();
+    let trimmed = target.trim();
+    let mut cfg = Config::load()?;
+    let stored = if cfg.remotes.contains_key(trimmed) {
+        trimmed.to_string()
+    } else {
+        config::validate_remote_spec(trimmed)?
+    };
+    // Remove any existing key that matches case-insensitively before inserting.
+    let existing_key = cfg.repo_remotes.keys().find(|k| k.eq_ignore_ascii_case(&repo)).cloned();
+    let prev = existing_key.and_then(|k| cfg.repo_remotes.remove(&k));
+    cfg.repo_remotes.insert(repo.clone(), stored.clone());
+    cfg.save()?;
+    let verb = if prev.is_some() { "updated" } else { "added" };
+    Ok(format!("{verb} repo remote {repo} = {stored}\n"))
+}
+
+/// Remove a per-repository remote mapping from `$FUNES_HOME/config.toml`.
+pub fn rm_repo(repo: &str) -> Result<String> {
+    let repo = crate::traces::repo::validate_repo(repo)?;
+    let mut cfg = Config::load()?;
+    let key = cfg.repo_remotes.keys().find(|k| k.eq_ignore_ascii_case(repo)).cloned();
+    let Some(key) = key else {
+        bail!(
+            "no `[repo_remotes]` entry for {repo:?} in {}",
+            home::config_file().display()
+        );
+    };
+    let removed = cfg.repo_remotes.remove(&key).unwrap_or_default();
+    cfg.save()?;
+    Ok(format!("removed repo remote {key} ({removed})\n"))
 }

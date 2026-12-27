@@ -28,6 +28,9 @@ you wrote yourself is never touched.
 | --- | --- |
 | `-y`, `--yes` | Skip the wrong-memory confirmation (below). |
 | `--compact` | Compact the remote after pushing, even if the unindexed backlog is below the threshold that triggers it. With nothing new to push, compact only. `--force-reindex` is the old name. |
+| `--repo <owner/name>` | Publish only embedded chunks whose checkout resolved to this repository. When `MEMORY` is omitted, resolves the target from `[repo_remotes]` in `~/.funes/config.toml`. |
+| `--current-repo` | Resolve `--repo` (and target from `[repo_remotes]` when `MEMORY` is omitted) from the current directory's git `origin` remote. |
+| `--all-repos` | Explicitly publish chunks across every local repository even when `[repo_remotes]` is configured. |
 
 Once 500 pushed rows sit unindexed on the remote, a push also compacts it: it merges the small
 fragments, adds those rows to the search indexes, and deletes the old versions.

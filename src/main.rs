@@ -214,9 +214,10 @@ enum Cmd {
     /// Publish your local memory's new embedded chunks to a remote memory (GCP GCS or HF Hub).
     Push {
         /// Memory to publish to: `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…` URI, or a
-        /// configured `[remotes]` alias in `~/.funes/config.toml`.
+        /// configured `[remotes]` alias in `~/.funes/config.toml`. May be omitted when `--repo` or
+        /// `--current-repo` resolves via `[repo_remotes]`.
         #[arg(value_name = "MEMORY")]
-        memory: String,
+        memory: Option<String>,
         /// Skip the confirmation when the target holds none of the chunks to publish.
         #[arg(short, long)]
         yes: bool,
@@ -224,6 +225,17 @@ enum Cmd {
         /// below the auto-compaction threshold. With nothing new to push, compact only.
         #[arg(long, alias = "force-reindex")]
         compact: bool,
+        /// Publish only embedded chunks whose checkout resolved to this repository (`owner/name`).
+        #[arg(long, value_name = "OWNER/NAME", conflicts_with = "current_repo")]
+        repo: Option<String>,
+        /// Resolve `--repo` (and target remote via `[repo_remotes]` if MEMORY is omitted) from the
+        /// current directory's git `origin` remote.
+        #[arg(long, conflicts_with = "repo")]
+        current_repo: bool,
+        /// Explicitly publish chunks across every local repository even when `[repo_remotes]` is
+        /// configured.
+        #[arg(long, conflicts_with_all = ["repo", "current_repo"])]
+        all_repos: bool,
         /// Publish embedded chunks from these sessions. Omit to publish every embedded chunk the
         /// remote does not already hold.
         #[arg(long, value_name = "SESSION")]
@@ -262,6 +274,10 @@ enum Cmd {
         /// this host is bound to, else your local memory.
         #[arg(value_name = "MEMORY")]
         memory: Option<String>,
+        /// Allow MCP tool calls to read arbitrary unconfigured remote URIs via the `memory`
+        /// parameter. Off by default so only local, bound, and `config.toml` remotes are allowed.
+        #[arg(long)]
+        allow_any_remote: bool,
     },
     /// Bind this host to a memory: every installed agent recalls from it and publishes to it.
     ///
@@ -336,6 +352,21 @@ enum ConfigAction {
         #[arg(value_name = "NAME")]
         name: String,
     },
+    /// Map a repository (`owner/name`) to a per-repo remote URI or `[remotes]` alias.
+    SetRepo {
+        /// Repository identity (`owner/name`).
+        #[arg(value_name = "OWNER/NAME")]
+        repo: String,
+        /// Remote memory URI (`gs://…`, `hf://…`, `<org>/<repo>`) or configured `[remotes]` alias.
+        #[arg(value_name = "URI_OR_ALIAS")]
+        remote: String,
+    },
+    /// Remove a per-repository remote mapping from `~/.funes/config.toml`.
+    RmRepo {
+        /// Repository identity (`owner/name`) to remove.
+        #[arg(value_name = "OWNER/NAME")]
+        repo: String,
+    },
 }
 
 // Flattened into every ask agent so they share the question positional and the read `--memory`
@@ -368,13 +399,21 @@ struct MemoryOpts {
     /// an `hf://…` URI, a configured `[remotes]` alias, a local path, or `local`. Omitted, the
     /// memory this host is bound to, with this host's turns not yet pushed to it; your local memory
     /// when the host is local.
-    #[arg(long = "memory", value_name = "MEMORY")]
+    #[arg(long = "memory", value_name = "MEMORY", conflicts_with = "current_repo")]
     memory: Option<String>,
+    /// Read the per-repo remote configured in `[repo_remotes]` for the current directory's git
+    /// `origin` repository.
+    #[arg(long = "current-repo", conflicts_with = "memory")]
+    current_repo: bool,
 }
 
 impl MemoryOpts {
     fn resolve(self) -> Result<Target> {
-        Target::resolve(self.memory.as_deref())
+        if self.current_repo {
+            Target::resolve_current_repo()
+        } else {
+            Target::resolve(self.memory.as_deref())
+        }
     }
 }
 
@@ -570,9 +609,23 @@ async fn run() -> Result<()> {
             memory,
             yes,
             compact,
+            repo,
+            current_repo,
+            all_repos,
             sessions,
         } => {
-            let pushed = push::run(&memory, compact, yes, &sessions).await?;
+            let pushed = push::run_scoped(
+                memory.as_deref(),
+                compact,
+                yes,
+                push::PushScope {
+                    repo,
+                    current_repo,
+                    all_repos,
+                    sessions,
+                },
+            )
+            .await?;
             print!("{}", pushed.report);
             // Secrets held back everything — a non-zero exit, so automation can react.
             if pushed.blocked {
@@ -591,13 +644,18 @@ async fn run() -> Result<()> {
                 ConfigAction::Show => config::show()?,
                 ConfigAction::SetRemote { name, uri } => config::set_remote(&name, &uri)?,
                 ConfigAction::RmRemote { name } => config::rm_remote(&name)?,
+                ConfigAction::SetRepo { repo, remote } => config::set_repo(&repo, &remote)?,
+                ConfigAction::RmRepo { repo } => config::rm_repo(&repo)?,
             };
             print!("{out}");
             Ok(())
         }
         Cmd::Scrub => scrub::run().await,
         Cmd::Update { force } => update::run(force).await,
-        Cmd::Mcp { memory } => mcp::run(memory).await,
+        Cmd::Mcp {
+            memory,
+            allow_any_remote,
+        } => mcp::run(memory, allow_any_remote).await,
         Cmd::Bind { memory } => bind::run(&memory).await,
         Cmd::Add { agent, memory, from } => add::run(&agent, memory.memory.as_deref(), from.as_deref()).await,
         Cmd::Remove { agent } => add::remove(&agent).await,
@@ -696,6 +754,69 @@ mod tests {
             Cmd::Config {
                 action: super::ConfigAction::RmRemote { ref name }
             } if name == "team"
+        ));
+        let cli = Cli::try_parse_from([
+            "funes",
+            "config",
+            "set-repo",
+            "acme/service-a",
+            "gs://my-bucket/service-a",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::SetRepo { ref repo, ref remote }
+            } if repo == "acme/service-a" && remote == "gs://my-bucket/service-a"
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "rm-repo", "acme/service-a"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::RmRepo { ref repo }
+            } if repo == "acme/service-a"
+        ));
+    }
+
+    #[test]
+    fn push_and_read_repo_scoping_flags_parse() {
+        let cli = Cli::try_parse_from(["funes", "push", "--current-repo", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Push {
+                memory: None,
+                current_repo: true,
+                yes: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "push", "team", "--repo", "acme/app"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Push {
+                memory: Some(ref m),
+                repo: Some(ref r),
+                ..
+            } if m == "team" && r == "acme/app"
+        ));
+        let cli = Cli::try_parse_from(["funes", "recall", "auth", "--current-repo"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Recall {
+                memory: super::MemoryOpts {
+                    memory: None,
+                    current_repo: true,
+                },
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "mcp", "--allow-any-remote"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Mcp {
+                allow_any_remote: true,
+                ..
+            }
         ));
     }
 }

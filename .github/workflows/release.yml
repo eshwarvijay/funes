@@ -53,8 +53,7 @@ jobs:
     permissions:
       contents: read
     if: github.event_name == 'workflow_dispatch'
-    runs-on:
-      group: aws-general-8-plus
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.new }}
@@ -117,8 +116,7 @@ jobs:
       !cancelled() &&
       (startsWith(github.ref, 'refs/tags/') || needs.compute.result == 'success'
         || github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-    runs-on:
-      group: aws-general-8-plus
+    runs-on: ubuntu-24.04
     # glibc compatibility is one-way: a binary runs on any glibc >= the one it was built against.
     # Building inside 22.04 pins the floor at glibc 2.35 regardless of the runner image.
     container: ubuntu:22.04
@@ -159,6 +157,7 @@ jobs:
           rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        if: env.PROFILE != 'dist'
         with:
           # Keyed by profile: fat-LTO deps have different fingerprints than the fast profile's, so a
           # shared key would make each profile's build restore the other's artifacts and recompile.
@@ -187,13 +186,13 @@ jobs:
       # Stamp the computed version into the working tree (no commit) so the binary embeds
       # it via CARGO_PKG_VERSION. Skipped on tag/PR builds, which use Cargo.toml as-is.
       - name: Set release version
-        if: needs.compute.outputs.version != ''
+        if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
-          NEW_VERSION: ${{ needs.compute.outputs.version }}
-        run: perl -i -pe 'if (!$d && s/^version = ".*"/version = "$ENV{NEW_VERSION}"/) { $d = 1 }' Cargo.toml
+          NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
+        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
 
       - name: Build
-        run: cargo build --profile ${PROFILE} --target ${{ matrix.target }}
+        run: cargo build --locked --profile ${PROFILE} --target ${{ matrix.target }}
 
       - name: Check binary version
         run: |
@@ -251,17 +250,18 @@ jobs:
           rustup target add aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        if: env.PROFILE != 'dist'
         with:
           key: release-aarch64-apple-darwin-${{ env.PROFILE }}
 
       - name: Set release version
-        if: needs.compute.outputs.version != ''
+        if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
-          NEW_VERSION: ${{ needs.compute.outputs.version }}
-        run: perl -i -pe 'if (!$d && s/^version = ".*"/version = "$ENV{NEW_VERSION}"/) { $d = 1 }' Cargo.toml
+          NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
+        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
 
       - name: Build
-        run: cargo build --profile ${PROFILE} --target aarch64-apple-darwin
+        run: cargo build --locked --profile ${PROFILE} --target aarch64-apple-darwin
 
       - name: Check binary version
         run: |
@@ -307,20 +307,21 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        if: env.PROFILE != 'dist'
         with:
           key: release-x86_64-pc-windows-msvc-${{ env.PROFILE }}
 
       - name: Set release version
-        if: needs.compute.outputs.version != ''
+        if: needs.compute.outputs.version != '' || startsWith(github.ref, 'refs/tags/v')
         env:
-          NEW_VERSION: ${{ needs.compute.outputs.version }}
-        run: perl -i -pe 'if (!$d && s/^version = ".*"/version = "$ENV{NEW_VERSION}"/) { $d = 1 }' Cargo.toml
+          NEW_VERSION: ${{ needs.compute.outputs.version || github.ref_name }}
+        run: perl -i -pe 'my $v = $ENV{NEW_VERSION}; $v =~ s/^v//; if (!$d && s/^version = ".*"/version = "$v"/) { $d = 1 }' Cargo.toml
 
       # The C runtime linked in, since Windows ships the UCRT but not VCRUNTIME140.dll.
       - name: Build
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --profile ${PROFILE} --target x86_64-pc-windows-msvc
+        run: cargo build --locked --profile ${PROFILE} --target x86_64-pc-windows-msvc
 
       # Read from the imports: a binary that needs the runtime DLLs starts on this runner anyway.
       - name: Check binary needs no Visual C++ runtime
@@ -360,8 +361,7 @@ jobs:
       needs.build-macos.result == 'success' &&
       needs.build-windows.result == 'success' &&
       (startsWith(github.ref, 'refs/tags/') || needs.compute.result == 'success')
-    runs-on:
-      group: aws-general-8-plus
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write # push the tag, create the release, push the dev-bump branch
@@ -438,9 +438,11 @@ jobs:
             --title "$TAG" \
             --generate-notes
 
-      # Publish the tagged release before advancing the root VERSION pointer. Root binaries remain
-      # available for clients released before tagged checksum verification was introduced.
+      # Publish the tagged release before advancing the root VERSION pointer. Only runs on the
+      # upstream huggingface/funes repository so forks never run unpinned PyPI installs inside the
+      # privileged `contents: write` publish job.
       - name: Publish binaries and installer to the Hugging Face bucket
+        if: github.repository == 'huggingface/funes'
         env:
           HF_TOKEN: ${{ secrets.HF_FUNES_RELEASE_TOKEN }}
           TAG_NAME: ${{ needs.compute.outputs.tag || github.ref_name }}

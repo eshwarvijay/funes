@@ -4,7 +4,7 @@
 
 use super::dataset;
 use super::{Memory, MemoryState};
-use crate::home;
+use crate::{config, home};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs::File;
@@ -52,11 +52,13 @@ pub(crate) fn held_before(memory_uri: &str) -> bool {
 fn record_at<'a>(path: &Path, ids: impl IntoIterator<Item = &'a String>) -> Result<()> {
     let dir = path.parent().context("push receipt has no parent directory")?;
     std::fs::create_dir_all(dir).context("creating the push receipt directory")?;
+    config::set_private_dir_perms(dir);
 
     // Lock a stable sibling rather than the receipt itself: the receipt is atomically replaced,
     // so locking its inode would let a second writer lock the replacement and race the first.
     let lock_dir = dir.join(".locks");
     std::fs::create_dir_all(&lock_dir).context("creating the push receipt lock directory")?;
+    config::set_private_dir_perms(&lock_dir);
     let lock_path = lock_dir.join(path.file_name().context("push receipt has no file name")?);
     let lock = File::options()
         .create(true)
@@ -80,6 +82,7 @@ fn record_at<'a>(path: &Path, ids: impl IntoIterator<Item = &'a String>) -> Resu
         writeln!(temp, "{id}").context("writing the push receipt")?;
     }
     temp.flush().context("flushing the push receipt")?;
+    config::set_private_file_perms(temp.path());
     temp.persist(path)
         .map_err(|e| anyhow::Error::new(e.error).context("saving the push receipt"))?;
     Ok(())
@@ -91,33 +94,53 @@ pub(crate) fn record<'a>(memory_uri: &str, ids: impl IntoIterator<Item = &'a Str
 }
 
 /// The local sessions holding rows `memory_uri` lacks, by this host's receipt.
+/// When `repo` is `Some`, only local sessions carrying chunks for `repo` are considered owed.
 /// Empty when nothing is owed, including when this host never pushed there or has nothing indexed.
-pub(crate) async fn owed_sessions(memory_uri: &str) -> Result<HashSet<String>> {
+pub(crate) async fn owed_sessions_for(memory_uri: &str, repo: Option<&str>) -> Result<HashSet<String>> {
     let Some(pushed_ids) = load(memory_uri) else {
         return Ok(HashSet::new());
     };
     let MemoryState::Ready(local) = Memory::local().state().await? else {
         return Ok(HashSet::new());
     };
-    Ok(dataset::ids_by_session(&local)
-        .await?
+    let by_session = match repo {
+        Some(r) => dataset::ids_by_session_for_repo(&local, r).await?,
+        None => dataset::ids_by_session(&local).await?,
+    };
+    Ok(by_session
         .into_iter()
         .filter(|(_, ids)| ids.iter().any(|id| !pushed_ids.contains(id)))
         .map(|(session, _)| session)
         .collect())
 }
 
+/// The local sessions holding rows `memory_uri` lacks, by this host's receipt.
+/// Empty when nothing is owed, including when this host never pushed there or has nothing indexed.
+#[allow(dead_code)]
+pub(crate) async fn owed_sessions(memory_uri: &str) -> Result<HashSet<String>> {
+    owed_sessions_for(memory_uri, None).await
+}
+
 /// Whether this host still owes `memory_uri` rows of `session_id` — reads that one session's ids,
-/// not the whole local memory.
-pub(crate) async fn owes_session(memory_uri: &str, session_id: &str) -> Result<bool> {
+/// not the whole local memory. When `repo` is `Some`, only rows belonging to `repo` count.
+pub(crate) async fn owes_session_for(memory_uri: &str, session_id: &str, repo: Option<&str>) -> Result<bool> {
     let Some(pushed_ids) = load(memory_uri) else {
         return Ok(false);
     };
     let MemoryState::Ready(local) = Memory::local().state().await? else {
         return Ok(false);
     };
-    let ids = dataset::ids(&local, Some(&dataset::eq("session_id", session_id))).await?;
+    let ids = match repo {
+        Some(r) => dataset::ids_for_session_and_repo(&local, session_id, r).await?,
+        None => dataset::ids(&local, Some(&dataset::eq("session_id", session_id))).await?,
+    };
     Ok(!ids.is_subset(&pushed_ids))
+}
+
+/// Whether this host still owes `memory_uri` rows of `session_id`.
+#[allow(dead_code)]
+pub(crate) async fn owes_session(memory_uri: &str, session_id: &str) -> Result<bool> {
+    owes_session_for(memory_uri, session_id, None).await
 }
 
 /// A memory URI as one path-safe file name.

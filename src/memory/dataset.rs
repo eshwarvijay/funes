@@ -462,6 +462,100 @@ pub async fn ids_by_session(ds: &Dataset) -> Result<HashMap<String, Vec<String>>
     Ok(by_session)
 }
 
+/// Every row's `id` whose `repo` column matches `repo` (exact token, case-insensitive, filtered
+/// in Rust memory rather than SQL `LIKE`). Returns an error if the dataset predates the `repo`
+/// column migration.
+pub async fn ids_for_repo(ds: &Dataset, repo: &str) -> Result<HashSet<String>> {
+    if !has_column(ds, "repo") {
+        anyhow::bail!("this memory has no `repo` column yet — re-index sessions to populate repo metadata");
+    }
+    let mut out = HashSet::new();
+    for batch in scan_rows(ds, &["id", "repo"], None, None).await? {
+        let (ids, repos) = (strs(&batch, "id"), strs(&batch, "repo"));
+        for i in 0..batch.num_rows() {
+            if crate::traces::repo::matches_repo(repos.get(i), repo) {
+                out.insert(ids.get(i).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every row's `id` matching `repo`, grouped by its `session_id`.
+pub async fn ids_by_session_for_repo(ds: &Dataset, repo: &str) -> Result<HashMap<String, Vec<String>>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashMap::new());
+    }
+    let mut by_session: HashMap<String, Vec<String>> = HashMap::new();
+    for batch in scan_rows(ds, &["id", "session_id", "repo"], None, None).await? {
+        let (ids, sessions, repos) = (strs(&batch, "id"), strs(&batch, "session_id"), strs(&batch, "repo"));
+        for i in 0..batch.num_rows() {
+            if crate::traces::repo::matches_repo(repos.get(i), repo) {
+                by_session
+                    .entry(sessions.get(i).to_string())
+                    .or_default()
+                    .push(ids.get(i).to_string());
+            }
+        }
+    }
+    Ok(by_session)
+}
+
+/// Every row's `id` in `session_id` whose `repo` column matches `repo`.
+pub async fn ids_for_session_and_repo(ds: &Dataset, session_id: &str, repo: &str) -> Result<HashSet<String>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashSet::new());
+    }
+    let mut out = HashSet::new();
+    for batch in scan_rows(ds, &["id", "repo"], Some(&eq("session_id", session_id)), None).await? {
+        let (ids, repos) = (strs(&batch, "id"), strs(&batch, "repo"));
+        for i in 0..batch.num_rows() {
+            if crate::traces::repo::matches_repo(repos.get(i), repo) {
+                out.insert(ids.get(i).to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Distinct non-empty `owner/name` identities (lowercased) across embedded rows of `ds`.
+/// Used to detect multi-repo local memories before an unfiltered push.
+pub async fn distinct_repos(ds: &Dataset) -> Result<HashSet<String>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashSet::new());
+    }
+    let mut out = HashSet::new();
+    for batch in scan_rows(ds, &["repo"], Some(EMBEDDED), None).await? {
+        let repos = strs(&batch, "repo");
+        for i in 0..batch.num_rows() {
+            // Take the first identity per row to avoid counting a single fork's origin+upstream as two repos.
+            if let Some(first) = repos.get(i).split_whitespace().next() {
+                out.insert(first.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Drop any row from `batches` whose `id` is in `drop_ids`. Keeps empty batches out of the result.
+pub fn filter_out_ids(batches: Vec<RecordBatch>, drop_ids: &HashSet<String>) -> Result<Vec<RecordBatch>> {
+    if drop_ids.is_empty() {
+        return Ok(batches);
+    }
+    let mut kept = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let ids = strs(&batch, "id");
+        let mask: BooleanArray = (0..batch.num_rows())
+            .map(|i| Some(!drop_ids.contains(ids.get(i))))
+            .collect();
+        let filtered = filter_record_batch(&batch, &mask).context("filtering already-committed chunk ids")?;
+        if filtered.num_rows() > 0 {
+            kept.push(filtered);
+        }
+    }
+    Ok(kept)
+}
+
 /// The [`Chunk`]s of `batches` (all columns), so a memory can be rewritten without its source.
 /// The `vector` column is dropped — rewritten rows are re-embedded.
 pub fn chunks(batches: &[RecordBatch]) -> Vec<Chunk> {
@@ -2298,5 +2392,29 @@ mod tests {
         assert_eq!(rows[2].tool_use_id, None);
         assert_eq!(rows[2].is_error, None);
         assert_eq!(rows[2].cwd, None);
+    }
+
+    #[tokio::test]
+    async fn filter_out_ids_drops_already_committed_rows_and_has_word_escapes_wildcards() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = table_uri(dir.path());
+        let t = turns(0, 2);
+        let mut all_chunks = chunk::chunks_from_turns(&t, true);
+        all_chunks[0].repo = "acme/alpha_1".into();
+        all_chunks[1].repo = "acme/alphaX1".into();
+        let batch = build_batch(model::ENGLISH, &all_chunks, Some(&vectors(all_chunks.len()))).unwrap();
+        let ds = create(&uri, batch.clone()).await.unwrap();
+
+        // Live Lance/DataFusion LIKE test: `_` in `acme/alpha_1` must NOT match `acme/alphaX1`.
+        let matched = ids(&ds, Some(&has_word("repo", "acme/alpha_1"))).await.unwrap();
+        assert_eq!(matched, HashSet::from([all_chunks[0].id.clone()]));
+
+        // filter_out_ids removes already-committed ids cleanly.
+        let drop = HashSet::from([all_chunks[0].id.clone()]);
+        let remaining = filter_out_ids(vec![batch], &drop).unwrap();
+        assert_eq!(ids_in(&remaining), HashSet::from([all_chunks[1].id.clone()]));
+        // Dropping every id yields an empty Vec.
+        let drop_all = HashSet::from([all_chunks[0].id.clone(), all_chunks[1].id.clone()]);
+        assert!(filter_out_ids(remaining, &drop_all).unwrap().is_empty());
     }
 }

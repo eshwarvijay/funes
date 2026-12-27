@@ -41,7 +41,7 @@ jobs:
       matrix:
         include:
           - os: linux
-            runner: { group: aws-general-8-plus }
+            runner: ubuntu-24.04
           - os: macos-15
             runner: macos-15
           - os: windows-latest
@@ -100,7 +100,20 @@ jobs:
       - name: Install trufflehog
         if: runner.os != 'Windows'
         run: |
-          curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh | sudo sh -s -- -b /usr/local/bin v3.95.5
+          set -euo pipefail
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)  asset="trufflehog_3.101.0_linux_amd64.tar.gz";  want="6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67" ;;
+            Darwin-arm64)  asset="trufflehog_3.101.0_darwin_arm64.tar.gz"; want="d6877745ab92dfec44e80b56c88e32c0605997e680daaf161c1c88200e6a5a8c" ;;
+            *) echo "unsupported CI runner $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/$asset" \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v3.101.0/$asset"
+          got="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+          test "$got" = "$want"
+          tar -xzf "$tmp/$asset" -C "$tmp" trufflehog
+          sudo install -m 0755 "$tmp/trufflehog" /usr/local/bin/trufflehog
           trufflehog --version
 
       - name: Install trufflehog
@@ -231,7 +244,20 @@ jobs:
       - name: Install trufflehog
         if: runner.os != 'Windows'
         run: |
-          curl -sSfL https://raw.githubusercontent.com/trufflesecurity/trufflehog/main/scripts/install.sh | sudo sh -s -- -b /usr/local/bin v3.95.5
+          set -euo pipefail
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)  asset="trufflehog_3.101.0_linux_amd64.tar.gz";  want="6e23e5a51c4be627243c31300c3b00f0aa8582d8de691c6be1d0a0b4e4108b67" ;;
+            Darwin-arm64)  asset="trufflehog_3.101.0_darwin_arm64.tar.gz"; want="d6877745ab92dfec44e80b56c88e32c0605997e680daaf161c1c88200e6a5a8c" ;;
+            *) echo "unsupported CI runner $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tmp/$asset" \
+            "https://github.com/trufflesecurity/trufflehog/releases/download/v3.101.0/$asset"
+          got="$(shasum -a 256 "$tmp/$asset" | awk '{print $1}')"
+          test "$got" = "$want"
+          tar -xzf "$tmp/$asset" -C "$tmp" trufflehog
+          sudo install -m 0755 "$tmp/trufflehog" /usr/local/bin/trufflehog
           trufflehog --version
 
       - name: Install trufflehog
@@ -293,8 +319,7 @@ jobs:
       contents: read
     name: ONNX Variant (merge only)
     if: github.event_name == 'push'
-    runs-on:
-      group: aws-general-8-plus
+    runs-on: ubuntu-24.04
     needs: lint-test
     timeout-minutes: 45
     env:

@@ -162,7 +162,10 @@ fn update(home: &Path, funes_home: &Path, log: &Path, integrations: Option<&Path
     ]);
     let out = run_with(&argv, home, funes_home, log, integrations, None);
     let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
-    assert!(said.contains("checking the latest funes version"), "{said}");
+    assert!(
+        said.contains("in-place binary self-update from the upstream Hugging Face bucket is disabled"),
+        "{said}"
+    );
     out
 }
 

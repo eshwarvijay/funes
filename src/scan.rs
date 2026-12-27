@@ -75,7 +75,13 @@ impl SecretScanner for Trufflehog {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        verify_trufflehog_binary(&self.bin)?;
         let dir = tempfile::tempdir().context("creating a temp dir for the secret scan")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+        }
         for (i, text) in texts.iter().enumerate() {
             std::fs::write(dir.path().join(i.to_string()), text)
                 .with_context(|| format!("staging text {i} for the scan"))?;
@@ -97,6 +103,36 @@ impl SecretScanner for Trufflehog {
         let records = interpret_scan_output(out.status.code(), &out.stdout, &out.stderr)?;
         group_by_file(records, texts.len())
     }
+}
+
+/// Fail closed if `$FUNES_TRUFFLEHOG` (or a shadowed `trufflehog` on `$PATH`) is not actually
+/// TruffleHog (e.g. `/usr/bin/true`, which would otherwise exit 0 with empty stdout and silently
+/// pass every secret through).
+fn verify_trufflehog_binary(bin: &Path) -> Result<()> {
+    let out = Command::new(bin)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("verifying trufflehog binary at {}", bin.display()))?;
+    if !out.status.success() {
+        bail!(
+            "{} failed `--version` ({:?}); refusing to treat it as trufflehog",
+            bin.display(),
+            out.status.code()
+        );
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !combined.to_ascii_lowercase().contains("trufflehog ") {
+        bail!(
+            "{} did not report a trufflehog version (`trufflehog <version>`); \
+             refusing to bypass the secret gate",
+            bin.display()
+        );
+    }
+    Ok(())
 }
 
 /// Which text each secret came from, read off the file trufflehog reported: each text is staged
@@ -520,6 +556,24 @@ mod tests {
     fn summary_counts_detectors() {
         assert_eq!(summary(["PrivateKey", "AWS", "AWS"]), "AWS×2, PrivateKey×1");
         assert_eq!(summary(std::iter::empty()), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_trufflehog_binary_rejects_noop_true_bypass() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_true = dir.path().join("true-shim");
+        std::fs::write(&fake_true, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_true, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = verify_trufflehog_binary(&fake_true).unwrap_err().to_string();
+        assert!(err.contains("bypass"), "{err}");
+
+        let good_shim = dir.path().join("th-shim");
+        std::fs::write(&good_shim, "#!/bin/sh\necho 'trufflehog 3.101.0'\n").unwrap();
+        std::fs::set_permissions(&good_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        verify_trufflehog_binary(&good_shim).unwrap();
     }
 
     #[test]

@@ -21,8 +21,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-/// Repo, for the build-from-source pointer on platforms with no prebuilt binary.
-const REPO: &str = "https://github.com/huggingface/funes";
+/// Repo, for the build-from-source and release pointer on this fork.
+const REPO: &str = "https://github.com/eshwarvijay/funes";
+
+/// Whether self-updating from upstream `hf://buckets/huggingface/funes` is disabled on this fork.
+/// Overwriting a GCS-enabled fork binary with an upstream HF Hub release would silently strip
+/// `gs://` remote support and break `$FUNES_HOME/config.toml`.
+const DISABLE_UPSTREAM_SELF_UPDATE: bool = true;
 
 /// How long the CLI `funes status` version check waits before giving up (silently). Short so an
 /// offline or slow Hub barely delays status; the update command itself has no such cap.
@@ -107,6 +112,19 @@ fn hand_over(exe: &Path) -> Result<()> {
 /// place. Idempotent — with `force`, reinstalls even when already up to date. The executable it
 /// replaced, or `None` when it was up to date.
 async fn binary(force: bool) -> Result<Option<PathBuf>> {
+    if DISABLE_UPSTREAM_SELF_UPDATE {
+        let current = env!("CARGO_PKG_VERSION");
+        let msg = format!(
+            "funes {current}: in-place binary self-update from the upstream Hugging Face bucket is \
+             disabled on this GCS-enabled fork so your binary is never overwritten with a non-GCS \
+             release — download pinned releases from {REPO}/releases (or run `SM_FUNES_MEMORY=1 bin/doctor.sh --heal` in secondmate)."
+        );
+        if force {
+            bail!("{msg}");
+        }
+        println!("{msg}");
+        return Ok(None);
+    }
     let asset = ASSET.ok_or_else(|| {
         anyhow!(
             "no prebuilt funes binary for this platform ({}/{}) — build from source: {REPO}#building-from-source",
@@ -380,6 +398,9 @@ fn verify_runs(path: &Path) -> Result<std::process::Output> {
 /// offline, or the check fails. Never errors and never blocks for long — a short timeout and
 /// any failure just yield no notice, so the check can't break or stall status.
 pub async fn upgrade_notice() -> Option<String> {
+    if DISABLE_UPSTREAM_SELF_UPDATE {
+        return None;
+    }
     let bucket = release_bucket(false).ok()?;
     let latest = match tokio::time::timeout(NOTICE_TIMEOUT, fetch_latest_version(&bucket)).await {
         Ok(Ok(v)) => v,

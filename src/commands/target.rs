@@ -8,8 +8,9 @@
 
 use super::recall::{memory_hint, Candidates, Search, SessionPool};
 use crate::config::Config;
-use crate::memory::{self, receipt, Memory, MemoryState};
-use anyhow::Result;
+use crate::memory::{self, dataset, receipt, Memory, MemoryState};
+use crate::traces::repo;
+use anyhow::{anyhow, Result};
 
 /// What a read verb reads, and the `--memory` a drill-down repeats to read the same.
 #[derive(Clone, Debug)]
@@ -40,6 +41,31 @@ impl Target {
     pub fn resolve(spec: Option<&str>) -> Result<Target> {
         Config::load()?;
         Ok(resolve_with(bound()?, spec))
+    }
+
+    /// Resolve the remote mapped in `[repo_remotes]` for the current working directory's git
+    /// checkout (`origin` remote).
+    pub fn resolve_current_repo() -> Result<Target> {
+        let cfg = Config::load()?;
+        let cwd = std::env::current_dir()?;
+        let cwd_str = cwd.to_string_lossy();
+        let current = repo::origin_of_cwd(&cwd_str).ok_or_else(|| {
+            anyhow!(
+                "`--current-repo` requires running inside a git checkout with an `origin` remote \
+                 (or a single unambiguous remote)"
+            )
+        })?;
+        let uri = cfg.resolve_repo_remote(&current).ok_or_else(|| {
+            anyhow!(
+                "no `[repo_remotes]` entry for {current:?} in ~/.funes/config.toml — add one with \
+                 `funes config set-repo {current} <remote-uri-or-alias>`"
+            )
+        })?;
+        Ok(Target {
+            memory: Memory::parse(&uri),
+            named: Some(uri),
+            bound: false,
+        })
     }
 
     /// What a call naming no memory reads on a server started on `spec`: `spec` as the bound
@@ -122,8 +148,9 @@ impl Target {
         let Some(uri) = self.overlaid() else {
             return Ok(vec![SessionPool::open(&self.memory).await?]);
         };
+        let repo_scope = Config::load().ok().and_then(|c| c.repo_for_remote(uri));
         let (pool, owed) = tokio::join!(SessionPool::open(&self.memory), async {
-            let owed = receipt::owed_sessions(uri).await?;
+            let owed = receipt::owed_sessions_for(uri, repo_scope.as_deref()).await?;
             if owed.is_empty() {
                 return Ok(None);
             }
@@ -142,7 +169,10 @@ impl Target {
     /// Whether this host still owes the bound memory rows of `session_id`.
     pub(crate) async fn owes_session(&self, session_id: &str) -> Result<bool> {
         match self.overlaid() {
-            Some(uri) => receipt::owes_session(uri, session_id).await,
+            Some(uri) => {
+                let repo_scope = Config::load().ok().and_then(|c| c.repo_for_remote(uri));
+                receipt::owes_session_for(uri, session_id, repo_scope.as_deref()).await
+            }
             None => Ok(false),
         }
     }
@@ -166,11 +196,15 @@ pub async fn unpushed(search: &Search, uri: &str) -> Result<Option<Candidates>> 
         return Ok(None);
     };
     // A local memory with no rows has nothing unpushed, and searching it is an error.
-    if !matches!(Memory::local().state().await?, MemoryState::Ready(_)) {
+    let MemoryState::Ready(local) = Memory::local().state().await? else {
         return Ok(None);
-    }
+    };
+    let repo_ids = match Config::load().ok().and_then(|c| c.repo_for_remote(uri)) {
+        Some(r) => Some(dataset::ids_for_repo(&local, &r).await?),
+        None => None,
+    };
     let mut pool = search.candidates(&Memory::local(), &|_| ()).await?;
-    pool.retain(|h| !pushed.contains(&h.id));
+    pool.retain(|h| !pushed.contains(&h.id) && repo_ids.as_ref().is_none_or(|ids| ids.contains(&h.id)));
     pool.hint("");
     Ok(Some(pool))
 }

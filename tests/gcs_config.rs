@@ -437,7 +437,11 @@ fn handle_gcs_conn(
 fn clean_test_scanner(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("fake-trufflehog");
-    fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(
+        &path,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'trufflehog 0.0.0-test'; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -829,4 +833,151 @@ async fn gcs_push_recall_and_compact_round_trip() {
     support::assert_success(&out);
     let recalled2 = String::from_utf8_lossy(&out.stdout);
     assert!(recalled2.contains("same GCS bucket"), "{recalled2}");
+}
+
+/// Multi-repo isolation, fail-closed cross-repo guard, fake `/usr/bin/true` scanner refusal,
+/// `config set-repo` / `rm-remote` guard, and fork `update` self-overwrite protection — all
+/// exercised against the real compiled `funes` binary and in-process HTTP GCS stub.
+#[cfg(unix)]
+#[test]
+fn per_repo_first_publish_isolation_cross_repo_guard_and_update_protection() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("funes");
+
+    // Two real git checkouts with distinct `origin` remotes so `funes index` populates `repo`.
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    for (dir, remote) in [
+        (&repo_a, "https://github.com/acme/service-a.git"),
+        (&repo_b, "https://github.com/acme/service-b.git"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+        assert!(Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "remote", "add", "origin", remote])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let turns = tmp.path().join("turns");
+    fs::create_dir_all(&turns).unwrap();
+    fs::write(
+        turns.join("multi.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"sa-1\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-27T10:00:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"alpha service-a architecture secretless decision\"}}]}}\n\
+             {{\"format\":1,\"session_id\":\"sb-1\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-27T10:05:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"beta service-b confidential billing pipeline\"}}]}}\n",
+            serde_json::to_string(repo_a.to_str().unwrap()).unwrap(),
+            serde_json::to_string(repo_b.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", turns.to_str().unwrap(), "--yes"], &[]));
+
+    let emu = FakeGcs::start("team-bucket");
+    let base_url = format!("http://{}", emu.addr);
+    let uri_a = "gs://team-bucket/service-a";
+    let env_emu = [("STORAGE_EMULATOR_HOST", base_url.as_str())];
+
+    // Configure alias + [repo_remotes], and verify rm-remote refuses while referenced.
+    support::assert_success(&funes_cmd(&home, &["config", "set-remote", "svc-a", uri_a], &[]));
+    support::assert_success(&funes_cmd(
+        &home,
+        &["config", "set-repo", "acme/service-a", "svc-a"],
+        &[],
+    ));
+    let rm_refused = funes_cmd(&home, &["config", "rm-remote", "svc-a"], &[]);
+    assert!(!rm_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&rm_refused.stderr).contains("referenced by `[repo_remotes]`"),
+        "{}",
+        String::from_utf8_lossy(&rm_refused.stderr)
+    );
+
+    // 1. Fail-closed cross-repo guard: bare unfiltered push to a repo-scoped remote MUST refuse.
+    let scanner = clean_test_scanner(tmp.path());
+    let scanner_str = scanner.to_str().unwrap();
+    let bare = funes_cmd(
+        &home,
+        &["push", "svc-a", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    assert!(
+        !bare.status.success(),
+        "bare unfiltered push to repo-scoped remote must refuse"
+    );
+    assert!(
+        String::from_utf8_lossy(&bare.stderr).contains("refusing unfiltered push"),
+        "{}",
+        String::from_utf8_lossy(&bare.stderr)
+    );
+
+    // 2. Fake `/usr/bin/true`-style scanner MUST be refused (no silent bypass).
+    let noop = tmp.path().join("noop-true");
+    fs::write(&noop, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&noop, fs::Permissions::from_mode(0o755)).unwrap();
+    let bypass = funes_cmd(
+        &home,
+        &["push", "--repo", "acme/service-a", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", noop.to_str().unwrap()),
+        ],
+    );
+    assert!(!bypass.status.success(), "noop scanner must be refused");
+    assert!(
+        String::from_utf8_lossy(&bypass.stderr).contains("bypass"),
+        "{}",
+        String::from_utf8_lossy(&bypass.stderr)
+    );
+
+    // 3. First publish with `--repo acme/service-a` (omitting MEMORY -> resolved from [repo_remotes])
+    //    must upload ONLY service-a's 1 chunk and ZERO service-b chunks (B1 regression test).
+    let pushed = funes_cmd(
+        &home,
+        &["push", "--repo", "acme/service-a", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    support::assert_success(&pushed);
+    let push_out = String::from_utf8_lossy(&pushed.stdout);
+    assert!(push_out.contains("pushed 1 chunks"), "{push_out}");
+
+    // Verify remote contains ONLY sa-1 and NEVER sb-1.
+    let reader_home = tmp.path().join("reader");
+    let listed = funes_cmd(&reader_home, &["sessions", "--memory", uri_a], &env_emu);
+    support::assert_success(&listed);
+    let list_out = String::from_utf8_lossy(&listed.stdout);
+    assert!(list_out.contains("sa-1"), "expected service-a session:\n{list_out}");
+    assert!(
+        !list_out.contains("sb-1"),
+        "service-b leaked into service-a bucket!\n{list_out}"
+    );
+
+    // 4. `funes update` never overwrites the fork binary with upstream HF (B3 regression test):
+    //    bare `funes update` prints fork release guidance (leaving agent integration refreshes working),
+    //    and `funes update --force` fails closed.
+    let upd = funes_cmd(&home, &["update"], &[]);
+    support::assert_success(&upd);
+    let upd_out = String::from_utf8_lossy(&upd.stdout);
+    assert!(upd_out.contains("eshwarvijay/funes/releases"), "{upd_out}");
+
+    let upd_force = funes_cmd(&home, &["update", "--force"], &[]);
+    assert!(
+        !upd_force.status.success(),
+        "fork `funes update --force` must refuse upstream HF overwrite"
+    );
+    let upd_err = String::from_utf8_lossy(&upd_force.stderr);
+    assert!(upd_err.contains("eshwarvijay/funes/releases"), "{upd_err}");
 }

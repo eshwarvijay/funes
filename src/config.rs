@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{gcs, home, hub};
+use crate::{gcs, home, hub, traces};
 
 /// Parsed `$FUNES_HOME/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +22,9 @@ pub struct Config {
     /// Optional named remote aliases (`alias = "gs://bucket/prefix"` or `"hf://datasets/org/repo"`).
     #[serde(default)]
     pub remotes: BTreeMap<String, String>,
+    /// Optional per-repository remote mapping (`"owner/name" = "alias-or-remote-uri"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_remotes: BTreeMap<String, String>,
 }
 
 /// Optional `[gcs]` settings in `$FUNES_HOME/config.toml`.
@@ -130,6 +133,29 @@ impl Config {
             if rest.is_none_or(|r| r.trim_start_matches('/').is_empty()) {
                 bail!("`gcs.endpoint` must be an `http://` or `https://` URL, got {trimmed:?}");
             }
+            if trimmed.starts_with("http://")
+                && !gcs::is_loopback_http_endpoint(trimmed)
+                && self.gcs.skip_signature != Some(true)
+            {
+                bail!(
+                    "refusing plaintext `http://` `gcs.endpoint` {trimmed:?} for a non-loopback host \
+                     without `skip_signature = true` (use `https://` so GCP credentials are not sent in cleartext)"
+                );
+            }
+        }
+        let mut seen_repos = std::collections::HashSet::new();
+        for (repo, target) in &self.repo_remotes {
+            let validated_repo = traces::repo::validate_repo(repo)
+                .with_context(|| format!("invalid `[repo_remotes]` repo key {repo:?}"))?;
+            let lower = validated_repo.to_ascii_lowercase();
+            if !seen_repos.insert(lower) {
+                bail!("duplicate `[repo_remotes]` key {repo:?} (repo names are matched case-insensitively)");
+            }
+            let trimmed = target.trim();
+            if !self.remotes.contains_key(trimmed) {
+                validate_remote_spec(trimmed)
+                    .with_context(|| format!("`[repo_remotes]` entry {repo:?} has invalid target"))?;
+            }
         }
         Ok(())
     }
@@ -139,11 +165,12 @@ impl Config {
         self.save_at(&home::config_file())
     }
 
-    /// Write `self` to `path` atomically (creating parent directories if needed).
+    /// Write `self` to `path` atomically (creating parent directories with private permissions if needed).
     pub fn save_at(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            set_private_dir_perms(parent);
         }
         let body = toml::to_string_pretty(self).context("serializing config.toml")?;
         let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))
@@ -152,6 +179,7 @@ impl Config {
         tmp.write_all(body.as_bytes())
             .context("writing temporary config file")?;
         tmp.flush().context("flushing temporary config file")?;
+        set_private_file_perms(tmp.path());
         tmp.persist(path)
             .map_err(|e| anyhow!(e.error).context(format!("saving {}", path.display())))?;
         Ok(())
@@ -164,6 +192,95 @@ impl Config {
             .then(|| self.remotes.get(trimmed).map(|s| s.trim()))
             .flatten()
     }
+
+    /// Resolve a repository `owner/name` to its configured remote URI via `[repo_remotes]`
+    /// (case-insensitive on repo name, expanding `[remotes]` aliases).
+    pub fn resolve_repo_remote(&self, repo: &str) -> Option<String> {
+        let needle = repo.trim();
+        let (_, target) = self.repo_remotes.iter().find(|(k, _)| k.eq_ignore_ascii_case(needle))?;
+        let trimmed = target.trim();
+        let resolved = self.remotes.get(trimmed).map(|s| s.trim()).unwrap_or(trimmed);
+        Some(canonicalize_remote(resolved))
+    }
+
+    /// If `uri` is uniquely mapped to one repository in `[repo_remotes]`, return that repository's
+    /// `owner/name`. Used to scope pushes, status coverage, and bound-memory overlays per repo.
+    pub fn repo_for_remote(&self, uri: &str) -> Option<String> {
+        let want = canonicalize_remote(uri);
+        let mut matched: Option<&str> = None;
+        for (repo, target) in &self.repo_remotes {
+            let trimmed = target.trim();
+            let resolved = self.remotes.get(trimmed).map(|s| s.trim()).unwrap_or(trimmed);
+            if canonicalize_remote(resolved) == want {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(repo.as_str());
+            }
+        }
+        matched.map(str::to_string)
+    }
+
+    /// Every `[repo_remotes]` repo key that references `[remotes]` alias `alias`.
+    pub fn repos_referencing_alias(&self, alias: &str) -> Vec<&str> {
+        let alias = alias.trim();
+        self.repo_remotes
+            .iter()
+            .filter(|(_, v)| v.trim() == alias)
+            .map(|(k, _)| k.as_str())
+            .collect()
+    }
+
+    /// Canonical URIs of every configured remote across `[remotes]` and `[repo_remotes]`.
+    pub fn configured_remote_uris(&self) -> Vec<String> {
+        let mut uris = Vec::new();
+        for target in self.remotes.values() {
+            uris.push(canonicalize_remote(target));
+        }
+        for target in self.repo_remotes.values() {
+            let trimmed = target.trim();
+            let resolved = self.remotes.get(trimmed).map(|s| s.trim()).unwrap_or(trimmed);
+            uris.push(canonicalize_remote(resolved));
+        }
+        uris.sort();
+        uris.dedup();
+        uris
+    }
+}
+
+/// Normalize a remote URI/shorthand into its canonical URI form for equality comparisons.
+pub(crate) fn canonicalize_remote(spec: &str) -> String {
+    let trimmed = spec.trim();
+    if trimmed.starts_with("gs://") {
+        if let Ok((b, p)) = gcs::parse_gcs(trimmed) {
+            return gcs::format_gcs(&b, &p);
+        }
+    } else if hub::is_remote_shorthand(trimmed) && !trimmed.contains(':') {
+        return format!("hf://datasets/{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+/// Best-effort private directory permissions (`0700` on Unix) for `$FUNES_HOME` directories.
+pub(crate) fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Best-effort private file permissions (`0600` on Unix) for `$FUNES_HOME` files.
+pub(crate) fn set_private_file_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Resolve `spec` through `$FUNES_HOME/config.toml`'s `[remotes]` map, returning the trimmed target
@@ -190,6 +307,11 @@ pub const STARTER_TEMPLATE: &str = r#"# funes local configuration (~/.funes/conf
 # Named remote aliases so you can run `funes bind team`, `funes push team`, or `--memory team`:
 # team = "gs://my-team-bucket/funes-memory"
 # personal = "hf://datasets/your-user/funes-memory"
+
+[repo_remotes]
+# Optional per-repository remotes so multi-repo laptops keep each repo's traces isolated:
+# "my-org/service-a" = "gs://my-team-bucket/service-a"
+# "my-org/service-b" = "team"
 
 [gcs]
 # Uses standard GCP Application Default Credentials (`gcloud auth application-default login`,
@@ -293,5 +415,64 @@ mod tests {
         let cfg = Config::load_at(&path).unwrap();
         assert_eq!(cfg.resolve_alias("team"), Some("gs://acme-bucket/mem/"));
         assert_eq!(cfg.resolve_alias(" team "), Some("gs://acme-bucket/mem/"));
+    }
+
+    #[test]
+    fn repo_remotes_resolve_aliases_case_insensitively_and_reject_invalid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[remotes]\nshared = 'gs://acme-bucket/shared/'\n\n\
+             [repo_remotes]\n'Acme/Service-A' = 'gs://acme-bucket/service-a/'\n'acme/service-b' = 'shared'\n",
+        )
+        .unwrap();
+        let cfg = Config::load_at(&path).unwrap();
+        assert_eq!(
+            cfg.resolve_repo_remote("acme/service-a").as_deref(),
+            Some("gs://acme-bucket/service-a")
+        );
+        assert_eq!(
+            cfg.resolve_repo_remote("ACME/SERVICE-B").as_deref(),
+            Some("gs://acme-bucket/shared")
+        );
+        assert_eq!(
+            cfg.repo_for_remote("gs://acme-bucket/service-a/").as_deref(),
+            Some("Acme/Service-A")
+        );
+        assert_eq!(cfg.repos_referencing_alias("shared"), vec!["acme/service-b"]);
+
+        // Case-insensitive duplicate keys are refused.
+        std::fs::write(
+            &path,
+            "[repo_remotes]\n'Acme/App' = 'gs://b/a'\n'acme/app' = 'gs://b/b'\n",
+        )
+        .unwrap();
+        assert!(Config::load_at(&path).is_err());
+
+        // Injection / bad repo keys are refused.
+        std::fs::write(&path, "[repo_remotes]\n\"'a/b'OR'1'='1\" = 'gs://b/a'\n").unwrap();
+        assert!(Config::load_at(&path).is_err());
+    }
+
+    #[test]
+    fn non_loopback_plaintext_http_endpoint_is_refused_unless_skip_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[gcs]\nendpoint = 'http://attacker.example:4443'\n").unwrap();
+        let err = Config::load_at(&path).unwrap_err();
+        assert!(format!("{err:#}").contains("cleartext"), "{err:#}");
+
+        // Loopback http:// is permitted (local fake-gcs-server).
+        std::fs::write(&path, "[gcs]\nendpoint = 'http://127.0.0.1:4443'\n").unwrap();
+        assert!(Config::load_at(&path).is_ok());
+
+        // Explicit skip_signature = true allows unsigned non-loopback http emulator (e.g. Docker service name).
+        std::fs::write(
+            &path,
+            "[gcs]\nendpoint = 'http://fake-gcs:4443'\nskip_signature = true\n",
+        )
+        .unwrap();
+        assert!(Config::load_at(&path).is_ok());
     }
 }

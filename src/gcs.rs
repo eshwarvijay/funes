@@ -118,6 +118,22 @@ pub fn is_immutable_lance_path(path: &str) -> bool {
     false
 }
 
+/// Whether `url` is an `http://` endpoint pointing strictly at a local loopback address
+/// (`127.0.0.1`, `localhost`, or `[::1]`). Non-loopback `http://` endpoints must never receive
+/// signed GCP OAuth2 Bearer tokens in plaintext.
+pub fn is_loopback_http_endpoint(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
 /// Build Lance / `object_store` storage options for a GCS memory from local `[gcs]` config and
 /// process environment variables.
 pub fn storage_options(cfg: &GcsConfig) -> HashMap<String, String> {
@@ -153,12 +169,7 @@ fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -
     });
 
     let from_emulator = env_endpoint.is_none() && cfg_endpoint.is_none() && emulator.is_some();
-    if let Some(endpoint) = env_endpoint.or(cfg_endpoint).or(emulator) {
-        if endpoint.starts_with("http://") {
-            opts.insert("allow_http".to_string(), "true".to_string());
-        }
-        opts.insert("google_base_url".to_string(), endpoint);
-    }
+    let resolved_endpoint = env_endpoint.or(cfg_endpoint).or(emulator);
 
     let has_explicit_creds = opts.contains_key("google_service_account")
         || [
@@ -179,6 +190,16 @@ fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -
     let skip = cfg
         .skip_signature
         .unwrap_or(env_skip || (from_emulator && !has_explicit_creds));
+
+    if let Some(endpoint) = resolved_endpoint {
+        // Only allow plaintext HTTP for loopback endpoints or unsigned local emulators so GCP
+        // OAuth2 Bearer tokens are never sent in cleartext across non-loopback HTTP.
+        if endpoint.starts_with("http://") && (skip || is_loopback_http_endpoint(&endpoint)) {
+            opts.insert("allow_http".to_string(), "true".to_string());
+        }
+        opts.insert("google_base_url".to_string(), endpoint);
+    }
+
     if skip {
         opts.insert("google_skip_signature".to_string(), "true".to_string());
         // object_store 0.14.x honors `skip_signature` on GET/LIST, but `Request::send` (used by

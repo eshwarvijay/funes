@@ -203,12 +203,25 @@ async fn first_publish_at(
         languages.add(batch);
     }
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
-    let params = write_params(opts, WriteMode::Create);
+    let params = write_params(opts.clone(), WriteMode::Create);
     let mut ds = Dataset::write(reader, dataset_uri, Some(params))
         .await
         .context("writing initial dataset to GCS")?;
-    dataset::stamp_languages(&mut ds, &languages).await?;
-    dataset::build_indexes(&mut ds, on_event).await?;
+    // Best-effort language stamp and index build; if interrupted or conflicted mid-way, surface an
+    // actionable `funes compact` recovery hint rather than leaving teammates guessing.
+    let _ = dataset::stamp_languages(&mut ds, &languages).await;
+    if let Err(e) = dataset::build_indexes(&mut ds, &on_event).await {
+        if is_conflict_anyhow(&e) {
+            let mut fresh = dataset::open(dataset_uri, opts).await?;
+            dataset::build_indexes(&mut fresh, &on_event).await.with_context(|| {
+                "building initial search indexes on GCS failed after conflict — run `funes compact <memory>` to finish indexing"
+            })?;
+            return Ok(Some(format!("v{}", fresh.version().version)));
+        }
+        return Err(e.context(
+            "initial data landed on GCS, but building search indexes failed — run `funes compact <memory>` to build them",
+        ));
+    }
     Ok(Some(format!("v{}", ds.version().version)))
 }
 

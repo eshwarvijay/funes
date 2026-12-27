@@ -27,7 +27,7 @@ benchmarks, and tests because it leaves the normal local memory untouched.
 | `index-coverage.json` | The last sweep's small coverage snapshot used by `funes status`. |
 | `pushed/` | Per-remote receipts used to report this host's pending push coverage. |
 | `bound` | The memory this host is bound to, as typed to `funes bind`; absent when the host is local. |
-| `config.toml` | Optional local configuration: `[remotes]` aliases and `[gcs]` transport overrides (managed with `funes config`). |
+| `config.toml` | Optional local configuration (`0600` on Unix): `[remotes]` aliases, `[repo_remotes]` per-repository targets, and `[gcs]` transport overrides (managed with `funes config`). |
 | `cache/gcs/` | Local whole-file read-through cache for immutable Lance files fetched from `gs://` remotes. |
 
 The memory and indexing state are derived from the original agent transcripts and can be rebuilt,

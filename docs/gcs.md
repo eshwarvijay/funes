@@ -35,19 +35,32 @@ gs://<your-bucket>/<prefix>/chunks.lance/
 ## 1. Provision a private GCS bucket
 
 `funes` never creates GCP buckets automatically—provision one through Terraform or `gcloud` with
-uniform bucket-level access and your preferred region/KMS policy:
+uniform bucket-level access, **Object Versioning**, and **Soft Delete (>= 7 days)** so an
+accidental delete or bad write by a peer writer can be recovered:
 
 ```bash
 gcloud storage buckets create gs://<your-team-bucket> \
   --location=us-central1 \
-  --uniform-bucket-level-access
+  --uniform-bucket-level-access \
+  --enable-versioning \
+  --soft-delete-duration=7d
 ```
 
-### IAM roles
+### Bucket topology & IAM isolation
+
+- **Strongest isolation (recommended for confidential repos):** one GCS bucket per repository or
+  confidentiality boundary (`gs://<org>-funes-<repo>`).
+- **Shared bucket with per-repo prefixes (`gs://<team-bucket>/<repo-name>`):** scope every
+  teammate's `roles/storage.objectUser` grant with a GCP IAM Condition covering both object access
+  and prefix listing:
+  ```cel
+  resource.name.startsWith("projects/_/buckets/<team-bucket>/objects/<repo-name>/") ||
+  api.getAttribute("storage.googleapis.com/objectListPrefix", "").startsWith("<repo-name>/")
+  ```
 
 | Audience | Recommended IAM role | Capabilities |
 | --- | --- | --- |
-| Teammates pushing & recalling | `roles/storage.objectUser` (on the bucket or prefix) | `recall`, `get`, `sessions`, `push`, `compact` |
+| Teammates pushing & recalling | `roles/storage.objectUser` (bucket or IAM-Condition prefix) | `recall`, `get`, `sessions`, `push`, `compact` |
 | Read-only teammates / CI | `roles/storage.objectViewer` | `recall`, `get`, `sessions`, `scan`, `sketch` |
 
 ## 2. Authenticate locally
@@ -64,47 +77,55 @@ Alternatively:
 - On GCE / GKE / Cloud Run, Workload Identity / Metadata Server credentials work automatically.
 - Or point `[gcs].service_account_path` in `~/.funes/config.toml` at a key file.
 
-## 3. Configure a local alias & bind (optional)
+## 3. Configure local aliases & per-repo remotes (multi-repo laptops)
 
-Each developer can either use the full `gs://` URI directly or define a short local alias in
+For developers working across **multiple repositories on one laptop**, keep your host bound to
+`local` (the default) and map each repository to its own GCS folder under `[repo_remotes]` in
 `~/.funes/config.toml`:
 
 ```bash
-# Optional: save a short local alias on your machine
-funes config set-remote team gs://<your-team-bucket>/funes/my-repo
+# Map each repo to its own GCS prefix (or to a [remotes] alias)
+funes config set-repo my-org/service-a gs://<your-team-bucket>/service-a
+funes config set-repo my-org/service-b gs://<your-team-bucket>/service-b
 funes config show
 
-# Bind this host (all installed agents follow and start syncing to it)
+# Inside a checkout of my-org/service-a: pushes ONLY service-a chunks to its GCS prefix
+funes push --current-repo
+
+# Recall or ask against the current repo's shared team memory
+funes recall "why did we switch to Cloud Run" --current-repo
+```
+
+`funes push` fails closed against an unfiltered push to a repo-scoped remote (or when
+`[repo_remotes]` is configured and your local memory holds multiple repos), preventing accidental
+cross-repo trace leakage.
+
+If you work on a single shared team memory, you can still save a short alias and bind the host:
+
+```bash
+funes config set-remote team gs://<your-team-bucket>/funes/my-repo
 funes bind team
-# …or without an alias:
-funes bind gs://<your-team-bucket>/funes/my-repo
-```
-
-To push or recall one-off without changing your host binding:
-
-```bash
-funes push gs://<your-team-bucket>/funes/my-repo
-funes recall "why did we switch to Cloud Run" --memory gs://<your-team-bucket>/funes/my-repo
-```
-
-To switch back to local-only at any time:
-
-```bash
+# …or back to local-only at any time:
 funes bind local
 ```
 
 ## Local config options (`~/.funes/config.toml`)
 
-Run `funes config init` to generate a commented starter file:
+Run `funes config init` to generate a commented starter file (created with `0600` permissions on
+Unix):
 
 ```toml
 [remotes]
 team = "gs://my-team-bucket/funes-memory"
 personal = "hf://datasets/your-user/funes-memory"
 
+[repo_remotes]
+"my-org/service-a" = "gs://my-team-bucket/service-a"
+"my-org/service-b" = "team"
+
 [gcs]
 # service_account_path = "/path/to/service-account.json"
-# endpoint = "http://127.0.0.1:4443"
+# endpoint = "http://127.0.0.1:4443"   # non-loopback http:// refused unless skip_signature = true
 # skip_signature = false
 # cache = true
 ```
