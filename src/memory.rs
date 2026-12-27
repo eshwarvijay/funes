@@ -91,11 +91,16 @@ impl Memory {
                 .unwrap_or_else(|_| spec.to_string());
             Memory::Remote { uri }
         } else if spec.starts_with("hf://") {
-            Memory::Remote { uri: spec.to_string() }
+            let uri = parse_hf(spec)
+                .map(|(o, n, p)| crate::hub::format_hf(&o, &n, &p))
+                .unwrap_or_else(|_| spec.to_string());
+            Memory::Remote { uri }
         } else if is_remote_shorthand(spec) {
-            Memory::Remote {
-                uri: format!("hf://datasets/{spec}"),
-            }
+            let expanded = format!("hf://datasets/{spec}");
+            let uri = parse_hf(&expanded)
+                .map(|(o, n, p)| crate::hub::format_hf(&o, &n, &p))
+                .unwrap_or(expanded);
+            Memory::Remote { uri }
         } else {
             Memory::Local {
                 path: PathBuf::from(spec),

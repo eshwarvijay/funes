@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Result};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Validate a strict `owner/name` repository identifier for config keys and push filters.
@@ -74,6 +74,18 @@ fn identity(url: &str) -> Option<String> {
     (segs.len() >= 2).then(|| format!("{}/{}", segs[segs.len() - 2], segs[segs.len() - 1]))
 }
 
+/// Build a `git -C <cwd>` command with hook-inherited `GIT_DIR` / `GIT_WORK_TREE` /
+/// `GIT_INDEX_FILE` cleared so explicit paths always query that checkout rather than an ambient
+/// git hook's repo.
+fn git_cmd(cwd: &str) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", cwd])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
 /// The `owner/name` identities every git remote of the checkout at `cwd` names — space-joined,
 /// deduped, sorted. Any remote counts, so a fork's `upstream` is included alongside its `origin`.
 /// Empty when `cwd` isn't a resolvable git checkout (gone, not a repo, or git unavailable).
@@ -81,7 +93,7 @@ pub fn of_cwd(cwd: &str) -> String {
     if !Path::new(cwd).is_dir() {
         return String::new();
     }
-    let Ok(out) = Command::new("git").args(["-C", cwd, "remote", "-v"]).output() else {
+    let Ok(out) = git_cmd(cwd).args(["remote", "-v"]).output() else {
         return String::new();
     };
     if !out.status.success() {
@@ -105,10 +117,7 @@ pub fn origin_of_cwd(cwd: &str) -> Option<String> {
     if !Path::new(cwd).is_dir() {
         return None;
     }
-    if let Ok(out) = Command::new("git")
-        .args(["-C", cwd, "remote", "get-url", "origin"])
-        .output()
-    {
+    if let Ok(out) = git_cmd(cwd).args(["remote", "get-url", "origin"]).output() {
         if out.status.success() {
             if let Some(id) = identity(&String::from_utf8_lossy(&out.stdout)) {
                 return Some(id);
@@ -119,6 +128,26 @@ pub fn origin_of_cwd(cwd: &str) -> Option<String> {
     let mut tokens = all.split_whitespace();
     let first = tokens.next()?;
     tokens.next().is_none().then(|| first.to_string())
+}
+
+/// The top-level working tree directory of the git checkout containing `cwd`. Works for both
+/// primary clones and linked worktrees. Returns `None` outside a git working tree.
+pub fn top_level_of_cwd(cwd: &str) -> Option<PathBuf> {
+    if !Path::new(cwd).is_dir() {
+        return None;
+    }
+    let out = git_cmd(cwd).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    p.is_dir().then_some(p)
 }
 
 #[cfg(test)]
@@ -211,6 +240,13 @@ mod tests {
         assert_eq!(
             origin_of_cwd(dir.path().to_str().unwrap()).as_deref(),
             Some("zdev/funes")
+        );
+        let sub = dir.path().join("nested").join("dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let top = top_level_of_cwd(sub.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(top).unwrap(),
+            std::fs::canonicalize(dir.path()).unwrap()
         );
     }
 

@@ -38,13 +38,47 @@ pub fn is_gcs_uri(uri: &str) -> bool {
     uri.starts_with("gs://")
 }
 
+/// Whether `c` is forbidden in remote memory URIs (any ASCII/Unicode control including C1 CSI,
+/// whitespace, Unicode bidi/format overrides, URI query/fragment/backslash, or shell metacharacters).
+pub(crate) fn is_unsafe_uri_char(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\\' | '?'
+                | '#'
+                | ';'
+                | '|'
+                | '&'
+                | '$'
+                | '`'
+                | '\''
+                | '"'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '*'
+                | '!'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 /// Parse `gs://<bucket>[/<prefix…>]` into `(bucket, prefix)`. Leading/trailing slashes on `prefix`
 /// are normalized away; empty prefix means bucket root.
 pub fn parse_gcs(uri: &str) -> Result<(String, String)> {
     let rest = uri.strip_prefix("gs://").context("GCS memory must be a gs:// URI")?;
+    if rest.chars().any(is_unsafe_uri_char) {
+        bail!("GCS URI contains unsafe or control characters: {uri:?}");
+    }
     let rest = rest.trim_end_matches('/');
     if rest.is_empty() {
-        bail!("expected gs://<bucket>[/<prefix>], got {uri}");
+        bail!("expected gs://<bucket>[/<prefix>], got {uri:?}");
     }
     let (bucket, raw_prefix) = match rest.split_once('/') {
         Some((b, p)) => (b, p),
@@ -57,10 +91,7 @@ pub fn parse_gcs(uri: &str) -> Result<(String, String)> {
             continue;
         }
         if seg == "." || seg == ".." {
-            bail!("GCS prefix cannot contain relative path segments ({seg:?}): {uri}");
-        }
-        if seg.contains(['\\', '\0', '?', '#']) || seg.bytes().any(|b| b.is_ascii_control()) {
-            bail!("GCS prefix contains invalid characters ({seg:?}): {uri}");
+            bail!("GCS prefix cannot contain relative path segments ({seg:?}): {uri:?}");
         }
         segs.push(seg);
     }

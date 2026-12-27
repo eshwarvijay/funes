@@ -233,8 +233,15 @@ fn find_in(env: impl Fn(&str) -> Option<OsString>, exists: impl Fn(&Path) -> boo
     // `trufflehog.exe` on Windows, where a file is a program by its extension.
     let bin = format!("trufflehog{}", std::env::consts::EXE_SUFFIX);
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(over) = env("FUNES_TRUFFLEHOG") {
-        candidates.push(PathBuf::from(over));
+    if let Some(over) = env("FUNES_TRUFFLEHOG").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(over);
+        if exists(&p) {
+            return Ok(p);
+        }
+        bail!(
+            "FUNES_TRUFFLEHOG is set to {}, which does not exist — refusing to fall back to $PATH or proceed unscanned (check FUNES_TRUFFLEHOG or unset it to use trufflehog from $PATH)",
+            p.display()
+        );
     }
     if let Some(path) = env("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|d| d.join(&bin)));
@@ -403,6 +410,15 @@ mod tests {
             _ => None,
         };
         assert_eq!(find_in(env, |_| true).unwrap(), PathBuf::from("/custom/trufflehog"));
+
+        // Explicit FUNES_TRUFFLEHOG pointing to a missing file MUST fail closed, never fall back to $PATH.
+        let err = find_in(env, |p| p == Path::new("/usr/bin/trufflehog"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("FUNES_TRUFFLEHOG") && err.contains("does not exist"),
+            "{err}"
+        );
 
         // No override: the first existing PATH entry wins, under the name a program has here.
         let env = |k: &str| (k == "PATH").then(|| std::env::join_paths(["/aa", "/bb"]).unwrap());

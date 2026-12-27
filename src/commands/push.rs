@@ -264,12 +264,8 @@ pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope:
                      `--repo <owner/name>` with `[repo_remotes]` configured in ~/.funes/config.toml"
                 )
             })?;
-            cfg.resolve_repo_remote(repo).ok_or_else(|| {
-                anyhow!(
-                    "no `[repo_remotes]` entry for {repo:?} in ~/.funes/config.toml — add one with \
-                     `funes config set-repo {repo} <remote-uri-or-alias>`"
-                )
-            })?
+            let cwd = std::env::current_dir()?;
+            super::config::resolve_or_trust_repo_remote(&cfg, repo, &cwd)?
         }
     };
 

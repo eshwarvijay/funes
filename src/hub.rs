@@ -132,15 +132,45 @@ fn is_windows_path(spec: &str) -> bool {
 }
 
 /// Parse `hf://datasets/<owner>/<name>[/<prefix…>]` into (owner, name, prefix). Empty prefix = repo
-/// root, matching how reads resolve a remote.
+/// root, matching how reads resolve a remote. Rejects control characters, whitespace, bidi/format
+/// overrides, shell metacharacters, and relative traversal segments (`.`/`..`).
 pub fn parse_hf(uri: &str) -> Result<(String, String, String)> {
     let rest = uri
         .strip_prefix("hf://")
         .context("remote memory must be an hf:// URI")?;
+    if rest.chars().any(crate::gcs::is_unsafe_uri_char) {
+        anyhow::bail!("hf:// URI contains unsafe or control characters: {uri:?}");
+    }
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     match segs.as_slice() {
-        ["datasets", owner, name, prefix @ ..] => Ok((owner.to_string(), name.to_string(), prefix.join("/"))),
-        _ => anyhow::bail!("expected hf://datasets/<owner>/<name>[/<path>], got {uri}"),
+        ["datasets", owner, name, prefix @ ..] => {
+            let valid_id = |s: &str| {
+                !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            };
+            if !valid_id(owner) || !valid_id(name) {
+                anyhow::bail!("invalid HF dataset repo `{owner}/{name}` in {uri:?}");
+            }
+            for seg in prefix {
+                if *seg == "." || *seg == ".." {
+                    anyhow::bail!("HF dataset prefix cannot contain relative path segments ({seg:?}): {uri:?}");
+                }
+            }
+            Ok((owner.to_string(), name.to_string(), prefix.join("/")))
+        }
+        _ => anyhow::bail!("expected hf://datasets/<owner>/<name>[/<path>], got {uri:?}"),
+    }
+}
+
+/// Format `(owner, name, prefix)` back into a canonical `hf://datasets/…` URI without trailing slash.
+pub fn format_hf(owner: &str, name: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        format!("hf://datasets/{owner}/{name}")
+    } else {
+        format!("hf://datasets/{owner}/{name}/{prefix}")
     }
 }
 

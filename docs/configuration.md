@@ -30,6 +30,27 @@ benchmarks, and tests because it leaves the normal local memory untouched.
 | `config.toml` | Optional local configuration (`0600` on Unix): `[remotes]` aliases, `[repo_remotes]` per-repository targets, and `[gcs]` transport overrides (managed with `funes config`). |
 | `cache/gcs/` | Local whole-file read-through cache for immutable Lance files fetched from `gs://` remotes. |
 
+### Per-repository `.funes.toml` (Trust-On-First-Use)
+
+Any private or public repository can optionally commit a 2-line `.funes.toml` at its git root so
+teammates do not need to copy-paste bucket URIs manually while keeping the `funes` binary itself
+100% generic:
+
+```toml
+[memory]
+remote = "gs://my-team-bucket/my-repo"
+```
+
+- Only `[memory].remote` (`gs://…`, `hf://datasets/…`, or `<org>/<repo>`) is permitted — transport
+  overrides (`[gcs]`, `endpoint`, `skip_signature`, credentials), local paths, symlinks, and unknown
+  fields are rejected fail-closed.
+- Never trusted silently: running `funes push --current-repo` or `funes recall --current-repo`
+  prompts once at a terminal (`[y/N]`, default no) and refuses off-TTY until you run
+  `funes config trust-repo`, which saves the mapping into your local `~/.funes/config.toml`
+  `[repo_remotes]`.
+- Your local `~/.funes/config.toml` `[repo_remotes]` always takes precedence if you want to
+  override a repository's `.funes.toml`.
+
 The memory and indexing state are derived from the original agent transcripts and can be rebuilt,
 and push receipts can be recreated by running `funes push <memory>`.
 

@@ -55,12 +55,8 @@ impl Target {
                  (or a single unambiguous remote)"
             )
         })?;
-        let uri = cfg.resolve_repo_remote(&current).ok_or_else(|| {
-            anyhow!(
-                "no `[repo_remotes]` entry for {current:?} in ~/.funes/config.toml — add one with \
-                 `funes config set-repo {current} <remote-uri-or-alias>`"
-            )
-        })?;
+        let current = repo::validate_repo(&current)?.to_string();
+        let uri = super::config::resolve_or_trust_repo_remote(&cfg, &current, &cwd)?;
         Ok(Target {
             memory: Memory::parse(&uri),
             named: Some(uri),

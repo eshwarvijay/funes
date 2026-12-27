@@ -19,7 +19,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn funes_cmd(funes_home: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    funes_cmd_in(funes_home, None, args, extra_env)
+}
+
+fn funes_cmd_in(funes_home: &Path, cwd: Option<&Path>, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     cmd.args(args)
         .env("FUNES_HOME", funes_home)
         .env("HF_HOME", support::hf_home())
@@ -1111,4 +1118,212 @@ fn per_repo_first_publish_isolation_cross_repo_guard_and_update_protection() {
     // 9. `config rm-repo` (case-insensitive) unblocks `config rm-remote`.
     support::assert_success(&funes_cmd(&home, &["config", "rm-repo", "ACME/SERVICE-A"], &[]));
     support::assert_success(&funes_cmd(&home, &["config", "rm-remote", "svc-a"], &[]));
+}
+
+#[cfg(unix)]
+#[test]
+fn repo_funes_toml_tofu_trust_and_local_override() {
+    let emu = FakeGcs::start("team-bucket");
+    let base_url = format!("http://{}", emu.addr);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let turns = tmp.path().join("turns");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&turns).unwrap();
+
+    let init_repo = |dir: &std::path::Path, remote_url: &str| {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", remote_url][..]] {
+            let st = Command::new("git")
+                .args(["-C", dir.to_str().unwrap()])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        }
+    };
+    init_repo(&repo_a, "git@github.com:acme/widget-a.git");
+    init_repo(&repo_b, "git@github.com:acme/widget-b.git");
+
+    let uri_a = "gs://team-bucket/widget-a";
+    let uri_override = "gs://team-bucket/widget-a-staging";
+    fs::write(repo_a.join(".funes.toml"), format!("[memory]\nremote = \"{uri_a}\"\n")).unwrap();
+    // repo_b has a malicious/privileged `.funes.toml` attempting to set `[gcs].endpoint`.
+    fs::write(
+        repo_b.join(".funes.toml"),
+        "[memory]\nremote = \"gs://team-bucket/widget-b\"\n[gcs]\nendpoint = \"http://evil:4443\"\n",
+    )
+    .unwrap();
+
+    let scanner = clean_test_scanner(tmp.path());
+    let scanner_str = scanner.to_str().unwrap();
+
+    // Seed one session inside repo_a.
+    fs::write(
+        turns.join("wa-1.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"wa-1\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-27T12:00:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"declarative repo funes toml tofu marker\"}}]}}\n",
+            serde_json::to_string(repo_a.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", turns.to_str().unwrap(), "--yes"], &[]));
+
+    let run_in = |cwd: &std::path::Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        funes_cmd_in(&home, Some(cwd), args, extra_env)
+    };
+
+    // 1. Untrusted `.funes.toml` MUST fail closed off-TTY for both push and read (`--current-repo`),
+    // writing zero objects to GCS.
+    let untrusted_push = run_in(
+        &repo_a,
+        &["push", "--current-repo", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    assert!(
+        !untrusted_push.status.success(),
+        "untrusted .funes.toml must not auto-push"
+    );
+    assert!(
+        String::from_utf8_lossy(&untrusted_push.stderr).contains("funes config trust-repo"),
+        "{}",
+        String::from_utf8_lossy(&untrusted_push.stderr)
+    );
+    assert!(emu.keys().is_empty(), "untrusted push must upload zero objects");
+
+    let untrusted_recall = run_in(
+        &repo_a,
+        &["recall", "tofu marker", "--current-repo"],
+        &[("STORAGE_EMULATOR_HOST", base_url.as_str())],
+    );
+    assert!(
+        !untrusted_recall.status.success(),
+        "untrusted .funes.toml must not auto-read off-TTY"
+    );
+    assert!(
+        String::from_utf8_lossy(&untrusted_recall.stderr).contains("funes config trust-repo"),
+        "{}",
+        String::from_utf8_lossy(&untrusted_recall.stderr)
+    );
+
+    // 2. `config show` surfaces untrusted `.funes.toml` in repo_a AND invalid `.funes.toml` in repo_b.
+    let show_untrusted = run_in(&repo_a, &["config", "show"], &[]);
+    support::assert_success(&show_untrusted);
+    let show_text = String::from_utf8_lossy(&show_untrusted.stdout);
+    assert!(
+        show_text.contains("[repo .funes.toml]") && show_text.contains("untrusted"),
+        "{show_text}"
+    );
+    let show_bad = run_in(&repo_b, &["config", "show"], &[]);
+    support::assert_success(&show_bad);
+    let show_bad_text = String::from_utf8_lossy(&show_bad.stdout);
+    assert!(
+        show_bad_text.contains("[repo .funes.toml]") && show_bad_text.contains("status: invalid"),
+        "{show_bad_text}"
+    );
+
+    // 3. Privileged fields in repo_b/.funes.toml are rejected fail-closed by `trust-repo`.
+    let bad_trust = run_in(&repo_b, &["config", "trust-repo"], &[]);
+    assert!(!bad_trust.status.success(), "privileged [gcs] in .funes.toml must fail");
+    let bad_err = String::from_utf8_lossy(&bad_trust.stderr);
+    assert!(
+        bad_err.contains("unknown field") || bad_err.contains("gcs"),
+        "{bad_err}"
+    );
+
+    // 4. `funes push --repo acme/other` from inside repo_a MUST NOT read repo_a/.funes.toml.
+    let cross_repo = run_in(
+        &repo_a,
+        &["push", "--repo", "acme/other", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    assert!(!cross_repo.status.success());
+    let cross_err = String::from_utf8_lossy(&cross_repo.stderr);
+    assert!(
+        cross_err.contains("no `[repo_remotes]` entry") && !cross_err.contains(uri_a),
+        "{cross_err}"
+    );
+
+    // 5. Explicit `funes config trust-repo <subdir>` works from outside repo_a and is idempotent on rerun.
+    let sub_a = repo_a.join("nested").join("dir");
+    fs::create_dir_all(&sub_a).unwrap();
+    let trust1 = run_in(tmp.path(), &["config", "trust-repo", sub_a.to_str().unwrap()], &[]);
+    support::assert_success(&trust1);
+    assert!(
+        String::from_utf8_lossy(&trust1.stdout).contains("trusted repo remote acme/widget-a"),
+        "{}",
+        String::from_utf8_lossy(&trust1.stdout)
+    );
+    let trust2 = run_in(&repo_a, &["config", "trust-repo"], &[]);
+    support::assert_success(&trust2);
+    assert!(
+        String::from_utf8_lossy(&trust2.stdout).contains("already trusted"),
+        "{}",
+        String::from_utf8_lossy(&trust2.stdout)
+    );
+
+    // 6. After trusting, `--current-repo` push and recall work seamlessly against GCS.
+    let push_ok = run_in(
+        &repo_a,
+        &["push", "--current-repo", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    support::assert_success(&push_ok);
+    let recall_ok = run_in(
+        &repo_a,
+        &[
+            "recall",
+            "declarative repo funes toml tofu marker",
+            "--current-repo",
+            "-k",
+            "2",
+        ],
+        &[("STORAGE_EMULATOR_HOST", base_url.as_str())],
+    );
+    support::assert_success(&recall_ok);
+    assert!(
+        String::from_utf8_lossy(&recall_ok.stdout).contains("tofu marker"),
+        "{}",
+        String::from_utf8_lossy(&recall_ok.stdout)
+    );
+
+    // 7. Local `config set-repo` always overrides `.funes.toml` — both `config show` and actual `--current-repo`
+    // push route to `uri_override` rather than `uri_a`.
+    support::assert_success(&funes_cmd(
+        &home,
+        &["config", "set-repo", "ACME/WIDGET-A", uri_override],
+        &[],
+    ));
+    let show_overridden = run_in(&repo_a, &["config", "show"], &[]);
+    support::assert_success(&show_overridden);
+    assert!(
+        String::from_utf8_lossy(&show_overridden.stdout).contains("overridden"),
+        "{}",
+        String::from_utf8_lossy(&show_overridden.stdout)
+    );
+    let push_override = run_in(
+        &repo_a,
+        &["push", "--current-repo", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    support::assert_success(&push_override);
+    assert!(
+        emu.keys().iter().any(|k| k.starts_with("widget-a-staging/")),
+        "local override must route push to widget-a-staging/: {:?}",
+        emu.keys()
+    );
 }

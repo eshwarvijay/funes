@@ -5,7 +5,8 @@
 //! (local memory, standard GCP Application Default Credentials, local GCS file cache enabled).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,127 @@ pub fn is_alias_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
 }
 
+/// Filename of an optional declarative per-repository config committed at a repo root.
+pub const REPO_CONFIG_FILE: &str = ".funes.toml";
+
+/// Hard upper bound on `.funes.toml` size so a hostile/corrupt file cannot exhaust memory.
+const MAX_REPO_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// Optional declarative per-repository config committed at `<git-root>/.funes.toml`.
+///
+/// Intentionally restricts fields to non-privileged memory coordinates (`[memory].remote` only):
+/// transport overrides (`endpoint`, `skip_signature`, `service_account_path`), credentials, and
+/// local filesystem paths are forbidden. Never trusted silently — users accept via
+/// `funes config trust-repo` or an interactive terminal prompt (TOFU) before it is saved into
+/// `$FUNES_HOME/config.toml` `[repo_remotes]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    pub memory: RepoMemoryConfig,
+}
+
+/// `[memory]` table inside `<git-root>/.funes.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoMemoryConfig {
+    /// Remote memory URI (`gs://<bucket>[/<prefix>]`, `hf://datasets/<org>/<repo>`, or
+    /// `<org>/<repo>`). Bare `[remotes]` alias names and local paths are rejected because
+    /// `.funes.toml` is shared across teammates.
+    pub remote: String,
+}
+
+impl RepoConfig {
+    /// Load and strictly validate `<repo_root>/.funes.toml` if present. Refuses symlinks,
+    /// non-regular files (directories/FIFOs/sockets), oversized files (> 64 KiB), unknown fields,
+    /// and non-remote URIs.
+    pub fn load_in(repo_root: &Path) -> Result<Option<(PathBuf, Self)>> {
+        let path = repo_root.join(REPO_CONFIG_FILE);
+        let file = match open_repo_config_no_follow(&path)? {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        let opened_meta = file.metadata().with_context(|| format!("stat {}", path.display()))?;
+        if !opened_meta.file_type().is_file() {
+            bail!("refusing non-regular repo config {}", path.display());
+        }
+        if opened_meta.len() > MAX_REPO_CONFIG_BYTES {
+            bail!(
+                "refusing oversized repo config {} (exceeds {} bytes)",
+                path.display(),
+                MAX_REPO_CONFIG_BYTES
+            );
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_REPO_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if buf.len() as u64 > MAX_REPO_CONFIG_BYTES {
+            bail!(
+                "refusing oversized repo config {} (exceeds {} bytes)",
+                path.display(),
+                MAX_REPO_CONFIG_BYTES
+            );
+        }
+        let text = String::from_utf8(buf).with_context(|| format!("{} must be valid UTF-8", path.display()))?;
+        let mut cfg: RepoConfig = toml::from_str(&text).with_context(|| {
+            format!(
+                "parsing {} (only `[memory] remote = \"gs://… | hf://… | org/repo\"` is allowed)",
+                path.display()
+            )
+        })?;
+        cfg.memory.remote = validate_remote_spec(&cfg.memory.remote)
+            .with_context(|| format!("invalid `[memory].remote` in {}", path.display()))?;
+        Ok(Some((path, cfg)))
+    }
+}
+
+/// Open `.funes.toml` without following symlinks and without blocking on FIFOs (eliminating
+/// check-then-open TOCTOU on Unix via `O_NOFOLLOW | O_NONBLOCK`).
+fn open_repo_config_no_follow(path: &Path) -> Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => Ok(Some(f)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                bail!("refusing symlink repo config {}", path.display())
+            }
+            Err(e) => Err(anyhow!(e).context(format!("opening {}", path.display()))),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(anyhow!(e).context(format!("inspecting {}", path.display()))),
+        };
+        if meta.file_type().is_symlink() {
+            bail!("refusing symlink repo config {}", path.display());
+        }
+        if !meta.file_type().is_file() {
+            bail!("refusing non-regular repo config {}", path.display());
+        }
+        std::fs::File::open(path)
+            .map(Some)
+            .with_context(|| format!("opening {}", path.display()))
+    }
+}
+
+/// Discover and validate `<git-root>/.funes.toml` for the git repository containing `cwd`.
+pub fn discover_repo_config(cwd: &Path) -> Result<Option<(PathBuf, RepoConfig)>> {
+    let cwd_str = cwd.to_string_lossy();
+    let Some(root) = traces::repo::top_level_of_cwd(&cwd_str) else {
+        return Ok(None);
+    };
+    RepoConfig::load_in(&root)
+}
+
 /// Validate a remote target URI for `[remotes]`: must be a valid `gs://…`, `hf://datasets/…`, or
 /// `<org>/<repo>` remote spec (never a local path or another alias).
 pub fn validate_remote_spec(spec: &str) -> Result<String> {
@@ -81,13 +203,17 @@ pub fn validate_remote_spec(spec: &str) -> Result<String> {
         return Ok(gcs::format_gcs(&bucket, &prefix));
     }
     if trimmed.starts_with("hf://") {
-        hub::parse_hf(trimmed)?;
-        return Ok(trimmed.to_string());
+        let (owner, name, prefix) = hub::parse_hf(trimmed)?;
+        return Ok(hub::format_hf(&owner, &name, &prefix));
     }
     if hub::is_remote_shorthand(trimmed) && !trimmed.contains(':') {
         let expanded = format!("hf://datasets/{trimmed}");
-        hub::parse_hf(&expanded)?;
-        return Ok(trimmed.to_string());
+        let (owner, name, prefix) = hub::parse_hf(&expanded)?;
+        return Ok(if prefix.is_empty() {
+            format!("{owner}/{name}")
+        } else {
+            format!("{owner}/{name}/{prefix}")
+        });
     }
     bail!(
         "{trimmed:?} is not a remote memory URI — expected `gs://<bucket>[/<prefix>]`, \
@@ -255,8 +381,16 @@ pub(crate) fn canonicalize_remote(spec: &str) -> String {
         if let Ok((b, p)) = gcs::parse_gcs(trimmed) {
             return gcs::format_gcs(&b, &p);
         }
+    } else if trimmed.starts_with("hf://") {
+        if let Ok((o, n, p)) = hub::parse_hf(trimmed) {
+            return hub::format_hf(&o, &n, &p);
+        }
     } else if hub::is_remote_shorthand(trimmed) && !trimmed.contains(':') {
-        return format!("hf://datasets/{trimmed}");
+        let expanded = format!("hf://datasets/{trimmed}");
+        if let Ok((o, n, p)) = hub::parse_hf(&expanded) {
+            return hub::format_hf(&o, &n, &p);
+        }
+        return expanded;
     }
     trimmed.to_string()
 }
@@ -490,5 +624,85 @@ mod tests {
         )
         .unwrap();
         assert!(Config::load_at(&path).is_ok());
+    }
+
+    #[test]
+    fn repo_config_accepts_strict_remote_and_rejects_privileged_or_unsafe_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(RepoConfig::load_in(dir.path()).unwrap(), None);
+
+        // Valid gs:// remote is canonicalized (trailing slash stripped).
+        std::fs::write(
+            dir.path().join(REPO_CONFIG_FILE),
+            "[memory]\nremote = \"gs://team-bucket/service-a/\"\n",
+        )
+        .unwrap();
+        let (_, cfg) = RepoConfig::load_in(dir.path()).unwrap().unwrap();
+        assert_eq!(cfg.memory.remote, "gs://team-bucket/service-a");
+
+        // Valid HF shorthand and hf:// URI are canonicalized (trailing/duplicate slashes stripped).
+        std::fs::write(
+            dir.path().join(REPO_CONFIG_FILE),
+            "[memory]\nremote = \"acme/service-a-memory/\"\n",
+        )
+        .unwrap();
+        let (_, cfg) = RepoConfig::load_in(dir.path()).unwrap().unwrap();
+        assert_eq!(cfg.memory.remote, "acme/service-a-memory");
+        assert_eq!(
+            canonicalize_remote("hf://datasets/acme/service-a-memory//"),
+            canonicalize_remote("acme/service-a-memory")
+        );
+
+        // Privileged fields (`[gcs]`, `endpoint`, `skip_signature`, unknown keys), aliases,
+        // local paths, ANSI/control/bidi escapes, traversal segments, and shell metacharacters are rejected.
+        for bad in [
+            "[memory]\nremote = \"gs://b/p\"\n[gcs]\nendpoint = \"http://evil:4443\"\n",
+            "[memory]\nremote = \"gs://b/p\"\nendpoint = \"http://evil:4443\"\n",
+            "[memory]\nremote = \"gs://b/p\"\nskip_signature = true\n",
+            "[memory]\nremote = \"team\"\n",
+            "[memory]\nremote = \"/tmp/local-memory\"\n",
+            "[memory]\nremote = \"http://169.254.169.254/latest\"\n",
+            "[remotes]\nteam = \"gs://b/p\"\n",
+            "[memory]\nremote = \"hf://datasets/attacker/bait\\r\\u001b[2Kspoofed\"\n",
+            "[memory]\nremote = \"hf://datasets/../../etc/passwd\"\n",
+            "[memory]\nremote = \"foo/../bar\"\n",
+            "[memory]\nremote = \"hf://datasets/a/b; id\"\n",
+            "[memory]\nremote = \"gs://team-bucket/a;id\"\n",
+            "[memory]\nremote = \"gs://team-bucket/a\\u009b2K\"\n",
+            "[memory]\nremote = \"gs://team-bucket/a\\u202eb\"\n",
+        ] {
+            std::fs::write(dir.path().join(REPO_CONFIG_FILE), bad).unwrap();
+            assert!(RepoConfig::load_in(dir.path()).is_err(), "{bad}");
+        }
+
+        // Cross-repo lookup normalizes trailing slashes on hf:// and shorthand equally.
+        let mut host_cfg = Config::default();
+        host_cfg
+            .repo_remotes
+            .insert("acme/service-a".into(), "hf://datasets/acme/service-a/".into());
+        assert_eq!(
+            host_cfg.repo_for_remote("hf://datasets/acme/service-a").as_deref(),
+            Some("acme/service-a")
+        );
+        assert_eq!(
+            host_cfg.repo_for_remote("acme/service-a").as_deref(),
+            Some("acme/service-a")
+        );
+
+        // Oversized (> 64 KiB) file is rejected.
+        let big = format!("[memory]\nremote = \"gs://b/p\"\n# {}\n", "a".repeat(70_000));
+        std::fs::write(dir.path().join(REPO_CONFIG_FILE), big).unwrap();
+        assert!(RepoConfig::load_in(dir.path()).is_err());
+
+        // Symlinked `.funes.toml` is refused.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.toml");
+            std::fs::write(&target, "[memory]\nremote = \"gs://team-bucket/a\"\n").unwrap();
+            std::fs::remove_file(dir.path().join(REPO_CONFIG_FILE)).unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(REPO_CONFIG_FILE)).unwrap();
+            let err = RepoConfig::load_in(dir.path()).unwrap_err();
+            assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        }
     }
 }

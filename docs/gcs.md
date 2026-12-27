@@ -96,6 +96,19 @@ funes push --current-repo
 funes recall "why did we switch to Cloud Run" --current-repo
 ```
 
+Alternatively, commit a 2-line `.funes.toml` at each repository's root (so every teammate gets the
+same remote without hardcoding anything in `funes` itself):
+
+```toml
+[memory]
+remote = "gs://<your-team-bucket>/service-a"
+```
+
+Teammates then clone the repo and run `funes config trust-repo` once (or accept the one-time
+terminal trust prompt on `funes push --current-repo` / `funes recall --current-repo`), which saves
+the mapping into their local `~/.funes/config.toml`. Untrusted `.funes.toml` files never auto-push
+or auto-read off-TTY, and cannot override `[gcs]` transport/endpoint settings.
+
 `funes push` fails closed against an unfiltered push to a repo-scoped remote (or when
 `[repo_remotes]` is configured and your local memory holds multiple repos), preventing accidental
 cross-repo trace leakage.

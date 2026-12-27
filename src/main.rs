@@ -367,6 +367,12 @@ enum ConfigAction {
         #[arg(value_name = "OWNER/NAME")]
         repo: String,
     },
+    /// Trust a repository's checked-in `.funes.toml` and save its remote to `~/.funes/config.toml`.
+    TrustRepo {
+        /// Path inside the git repository (defaults to the current directory).
+        #[arg(value_name = "PATH")]
+        path: Option<PathBuf>,
+    },
 }
 
 // Flattened into every ask agent so they share the question positional and the read `--memory`
@@ -646,6 +652,7 @@ async fn run() -> Result<()> {
                 ConfigAction::RmRemote { name } => config::rm_remote(&name)?,
                 ConfigAction::SetRepo { repo, remote } => config::set_repo(&repo, &remote)?,
                 ConfigAction::RmRepo { repo } => config::rm_repo(&repo)?,
+                ConfigAction::TrustRepo { path } => config::trust_repo(path.as_deref())?,
             };
             print!("{out}");
             Ok(())
@@ -775,6 +782,20 @@ mod tests {
             Cmd::Config {
                 action: super::ConfigAction::RmRepo { ref repo }
             } if repo == "acme/service-a"
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "trust-repo"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::TrustRepo { path: None }
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "trust-repo", "/tmp/my-repo"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::TrustRepo { path: Some(ref p) }
+            } if p == std::path::Path::new("/tmp/my-repo")
         ));
     }
 

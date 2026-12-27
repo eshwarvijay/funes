@@ -3,12 +3,16 @@
 //! writes org-specific settings into a repository.
 
 use std::fmt::Write as _;
+use std::io::IsTerminal;
+use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
-use crate::config::{self, Config, STARTER_TEMPLATE};
+use crate::config::{self, Config, RepoConfig, STARTER_TEMPLATE};
 use crate::home;
 use crate::memory::{self, Memory};
+use crate::traces;
+use crate::ui::prompt::confirm;
 
 /// Write a starter `$FUNES_HOME/config.toml`. Refuses to overwrite an existing file unless `force`.
 pub fn init(force: bool) -> Result<String> {
@@ -92,6 +96,35 @@ pub fn show() -> Result<String> {
             }
         }
     }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        match config::discover_repo_config(&cwd) {
+            Ok(Some((cfg_path, repo_cfg))) => {
+                let cwd_str = cwd.to_string_lossy();
+                let repo_id = traces::repo::origin_of_cwd(&cwd_str).filter(|r| traces::repo::validate_repo(r).is_ok());
+                let declared = config::canonicalize_remote(&repo_cfg.memory.remote);
+                let status = match repo_id.as_deref() {
+                    None => "unusable — no unambiguous git remote (origin)".to_string(),
+                    Some(r) => match cfg.resolve_repo_remote(r) {
+                        Some(local) if local == declared => "trusted".to_string(),
+                        Some(local) => format!("overridden by ~/.funes/config.toml -> {local}"),
+                        None => "untrusted — run `funes config trust-repo`".to_string(),
+                    },
+                };
+                let _ = writeln!(out, "\n[repo .funes.toml]");
+                let _ = writeln!(out, "  path: {}", cfg_path.display());
+                if let Some(r) = repo_id {
+                    let _ = writeln!(out, "  repo: {r}");
+                }
+                let _ = writeln!(out, "  remote: {} ({status})", repo_cfg.memory.remote);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = writeln!(out, "\n[repo .funes.toml]");
+                let _ = writeln!(out, "  status: invalid — {err:#}");
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -164,4 +197,105 @@ pub fn rm_repo(repo: &str) -> Result<String> {
     let removed = cfg.repo_remotes.remove(&key).unwrap_or_default();
     cfg.save()?;
     Ok(format!("removed repo remote {key} ({removed})\n"))
+}
+
+/// Trust a repository's checked-in `.funes.toml` (`[memory].remote`) and save its mapping into
+/// `$FUNES_HOME/config.toml` `[repo_remotes]`.
+pub fn trust_repo(path: Option<&Path>) -> Result<String> {
+    let dir = match path {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().context("determining current working directory")?,
+    };
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    let dir_str = dir.to_string_lossy();
+    let repo = traces::repo::origin_of_cwd(&dir_str).ok_or_else(|| {
+        anyhow!(
+            "{} is not inside a git checkout with an `origin` remote (or a single unambiguous remote)",
+            dir.display()
+        )
+    })?;
+    let repo = traces::repo::validate_repo(&repo)?.to_string();
+    let root = traces::repo::top_level_of_cwd(&dir_str)
+        .ok_or_else(|| anyhow!("cannot find git top-level for {}", dir.display()))?;
+    let Some((cfg_path, repo_cfg)) = RepoConfig::load_in(&root)? else {
+        bail!(
+            "no {} found at repository root {}",
+            config::REPO_CONFIG_FILE,
+            root.display()
+        );
+    };
+    let remote = repo_cfg.memory.remote;
+    let canonical = config::canonicalize_remote(&remote);
+    let mut cfg = Config::load()?;
+    if cfg.resolve_repo_remote(&repo).as_deref() == Some(canonical.as_str()) {
+        return Ok(format!(
+            "already trusted repo remote {repo} = {remote} (from {})\n",
+            cfg_path.display()
+        ));
+    }
+    let existing_key = cfg.repo_remotes.keys().find(|k| k.eq_ignore_ascii_case(&repo)).cloned();
+    let prev = existing_key.and_then(|k| cfg.repo_remotes.remove(&k));
+    cfg.repo_remotes.insert(repo.clone(), remote.clone());
+    cfg.save()?;
+    let verb = if prev.is_some() { "updated" } else { "trusted" };
+    Ok(format!(
+        "{verb} repo remote {repo} = {remote} (from {})\n",
+        cfg_path.display()
+    ))
+}
+
+/// Resolve `repo` to its trusted remote URI from `$FUNES_HOME/config.toml` `[repo_remotes]`.
+///
+/// If absent locally AND `cwd` is a checkout of `repo` containing a valid `.funes.toml`:
+/// - At an interactive terminal: prompts once (`[y/N]`, default no) and persists to
+///   `$FUNES_HOME/config.toml` `[repo_remotes]` on confirmation (Trust-On-First-Use).
+/// - Off a terminal (CI, scripts, hooks): fails closed, instructing the user to inspect
+///   `.funes.toml` and run `funes config trust-repo`.
+pub(crate) fn resolve_or_trust_repo_remote(cfg: &Config, repo: &str, cwd: &Path) -> Result<String> {
+    let repo = traces::repo::validate_repo(repo)?;
+    if let Some(uri) = cfg.resolve_repo_remote(repo) {
+        return Ok(uri);
+    }
+    let cwd_str = cwd.to_string_lossy();
+    let same_checkout = traces::repo::origin_of_cwd(&cwd_str).is_some_and(|origin| origin.eq_ignore_ascii_case(repo));
+    if same_checkout {
+        if let Some((cfg_path, repo_cfg)) = config::discover_repo_config(cwd)? {
+            let remote = repo_cfg.memory.remote;
+            if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                bail!(
+                    "{} declares remote {remote:?} for repository {repo}, which is not yet trusted \
+                     in ~/.funes/config.toml — inspect it and run `funes config trust-repo` to trust it",
+                    cfg_path.display()
+                );
+            }
+            let prompt = format!(
+                "{} declares remote {remote} for repository {repo}. Trust and save to ~/.funes/config.toml? [y/N] ",
+                cfg_path.display()
+            );
+            if !confirm(&prompt, false) {
+                bail!("declined untrusted repo config {} for {repo}", cfg_path.display());
+            }
+            let mut updated = Config::load()?;
+            let existing_key = updated
+                .repo_remotes
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(repo))
+                .cloned();
+            if let Some(k) = existing_key {
+                updated.repo_remotes.remove(&k);
+            }
+            let validated_repo = repo.to_string();
+            updated.repo_remotes.insert(validated_repo.clone(), remote.clone());
+            updated.save()?;
+            eprintln!("trusted repo remote {validated_repo} = {remote} (saved to ~/.funes/config.toml)");
+            return Ok(config::canonicalize_remote(&remote));
+        }
+    }
+    bail!(
+        "no `[repo_remotes]` entry for {repo:?} in ~/.funes/config.toml — add one with \
+         `funes config set-repo {repo} <remote-uri-or-alias>` (or commit `.funes.toml` and run \
+         `funes config trust-repo`)"
+    )
 }
