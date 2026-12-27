@@ -980,4 +980,135 @@ fn per_repo_first_publish_isolation_cross_repo_guard_and_update_protection() {
     );
     let upd_err = String::from_utf8_lossy(&upd_force.stderr);
     assert!(upd_err.contains("eshwarvijay/funes/releases"), "{upd_err}");
+
+    // 5. Mismatched `--repo` against a repo-scoped remote is refused.
+    let mismatch = funes_cmd(
+        &home,
+        &["push", "svc-a", "--repo", "acme/service-b", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    assert!(!mismatch.status.success(), "mismatched --repo must refuse");
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr).contains("mapped to acme/service-a"),
+        "{}",
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+
+    // 6. Multi-repo distinct_repos guard refuses unfiltered push even to an UNMAPPED remote when
+    //    `[repo_remotes]` is configured, while `--all-repos` explicitly allows it.
+    let uri_all = "gs://team-bucket/all-repos";
+    let unmapped_bare = funes_cmd(
+        &home,
+        &["push", uri_all, "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    assert!(!unmapped_bare.status.success());
+    assert!(
+        String::from_utf8_lossy(&unmapped_bare.stderr).contains("from 2 repositories"),
+        "{}",
+        String::from_utf8_lossy(&unmapped_bare.stderr)
+    );
+    let all_ok = funes_cmd(
+        &home,
+        &["push", uri_all, "--all-repos", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    support::assert_success(&all_ok);
+    assert!(
+        String::from_utf8_lossy(&all_ok.stdout).contains("pushed 2 chunks"),
+        "{}",
+        String::from_utf8_lossy(&all_ok.stdout)
+    );
+
+    // 7. `push --current-repo` & `recall --current-repo` resolve from git `origin` + `[repo_remotes]`.
+    fs::write(
+        turns.join("sa-2.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"sa-2\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-27T11:00:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"current-repo push and recall verification token\"}}]}}\n",
+            serde_json::to_string(repo_a.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", turns.to_str().unwrap(), "--yes"], &[]));
+    let mut cur_push_cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
+    cur_push_cmd
+        .current_dir(&repo_a)
+        .env("FUNES_HOME", &home)
+        .env("STORAGE_EMULATOR_HOST", &base_url)
+        .env("FUNES_TRUFFLEHOG", scanner_str)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .args(["push", "--current-repo", "--yes"]);
+    let cur_push = cur_push_cmd.output().unwrap();
+    support::assert_success(&cur_push);
+    assert!(
+        String::from_utf8_lossy(&cur_push.stdout).contains("pushed 1 chunks"),
+        "{}",
+        String::from_utf8_lossy(&cur_push.stdout)
+    );
+
+    let mut cur_recall_cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
+    cur_recall_cmd
+        .current_dir(&repo_a)
+        .env("FUNES_HOME", &home)
+        .env("STORAGE_EMULATOR_HOST", &base_url)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .args(["recall", "current-repo push and recall", "--current-repo", "-k", "2"]);
+    let cur_recall = cur_recall_cmd.output().unwrap();
+    support::assert_success(&cur_recall);
+    assert!(
+        String::from_utf8_lossy(&cur_recall.stdout).contains("verification token"),
+        "{}",
+        String::from_utf8_lossy(&cur_recall.stdout)
+    );
+
+    // 8. Conflict-retry dedup: inject a 412 conflict on append and confirm zero duplicate rows land.
+    emu.inject_manifest_conflict_once();
+    fs::write(
+        turns.join("sa-3.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"sa-3\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-27T11:30:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"conflict retry dedup check for service-a\"}}]}}\n",
+            serde_json::to_string(repo_a.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&funes_cmd(&home, &["index", turns.to_str().unwrap(), "--yes"], &[]));
+    let conflict_push = funes_cmd(
+        &home,
+        &["push", "--repo", "acme/service-a", "--yes"],
+        &[
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ],
+    );
+    support::assert_success(&conflict_push);
+    assert_eq!(emu.conflicts_injected(), 1);
+    let after_conflict = funes_cmd(&reader_home, &["sessions", "--memory", uri_a], &env_emu);
+    support::assert_success(&after_conflict);
+    let after_out = String::from_utf8_lossy(&after_conflict.stdout);
+    assert!(after_out.contains("sa-3") && !after_out.contains("sb-1"), "{after_out}");
+
+    // 9. `config rm-repo` (case-insensitive) unblocks `config rm-remote`.
+    support::assert_success(&funes_cmd(&home, &["config", "rm-repo", "ACME/SERVICE-A"], &[]));
+    support::assert_success(&funes_cmd(&home, &["config", "rm-remote", "svc-a"], &[]));
 }

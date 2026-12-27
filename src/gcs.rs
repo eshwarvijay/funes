@@ -119,19 +119,27 @@ pub fn is_immutable_lance_path(path: &str) -> bool {
 }
 
 /// Whether `url` is an `http://` endpoint pointing strictly at a local loopback address
-/// (`127.0.0.1`, `localhost`, or `[::1]`). Non-loopback `http://` endpoints must never receive
-/// signed GCP OAuth2 Bearer tokens in plaintext.
+/// (`127.0.0.1`, `localhost`, or `[::1]`) with no userinfo (`@`) and an optional valid numeric
+/// port. Non-loopback `http://` endpoints must never receive signed GCP OAuth2 Bearer tokens in
+/// plaintext.
 pub fn is_loopback_http_endpoint(url: &str) -> bool {
     let Some(rest) = url.trim().strip_prefix("http://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let valid_port =
+        |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0);
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        return after_v6.is_empty() || after_v6.strip_prefix(':').is_some_and(valid_port);
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    matches!(host, "127.0.0.1" | "localhost") && port.is_none_or(valid_port)
 }
 
 /// Build Lance / `object_store` storage options for a GCS memory from local `[gcs]` config and

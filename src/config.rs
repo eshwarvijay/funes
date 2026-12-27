@@ -459,13 +459,29 @@ mod tests {
     fn non_loopback_plaintext_http_endpoint_is_refused_unless_skip_signature() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[gcs]\nendpoint = 'http://attacker.example:4443'\n").unwrap();
-        let err = Config::load_at(&path).unwrap_err();
-        assert!(format!("{err:#}").contains("cleartext"), "{err:#}");
+        for bad in [
+            "http://attacker.example:4443",
+            "http://127.0.0.1:x@192.0.2.1:4443",
+            "http://localhost:x@attacker.example:4443",
+            "http://[::1]@attacker.example:4443",
+            "http://127.0.0.1.evil.example:4443",
+            "http://127.0.0.1:0",
+        ] {
+            std::fs::write(&path, format!("[gcs]\nendpoint = '{bad}'\n")).unwrap();
+            let err = Config::load_at(&path).unwrap_err();
+            assert!(format!("{err:#}").contains("cleartext"), "{bad}: {err:#}");
+        }
 
-        // Loopback http:// is permitted (local fake-gcs-server).
-        std::fs::write(&path, "[gcs]\nendpoint = 'http://127.0.0.1:4443'\n").unwrap();
-        assert!(Config::load_at(&path).is_ok());
+        // Loopback http:// (with or without valid port) is permitted (local fake-gcs-server).
+        for good in [
+            "http://127.0.0.1:4443",
+            "http://localhost:4443",
+            "http://[::1]:4443",
+            "http://127.0.0.1",
+        ] {
+            std::fs::write(&path, format!("[gcs]\nendpoint = '{good}'\n")).unwrap();
+            assert!(Config::load_at(&path).is_ok(), "{good}");
+        }
 
         // Explicit skip_signature = true allows unsigned non-loopback http emulator (e.g. Docker service name).
         std::fs::write(

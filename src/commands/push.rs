@@ -410,15 +410,24 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
 
     let cfg = Config::load()?;
     // Fail-closed cross-repo guard: if this remote is mapped to one repository in `[repo_remotes]`,
-    // refuse an unfiltered push unless explicitly scoped or opted in via `--all-repos`.
-    if repo_filter.is_none() && sessions.is_empty() && !scope.all_repos {
-        if let Some(mapped_repo) = cfg.repo_for_remote(&uri) {
+    // refuse an unfiltered push — or a mismatched `--repo` — unless explicitly opted in via `--all-repos`.
+    if let Some(mapped_repo) = cfg.repo_for_remote(&uri) {
+        if repo_filter.is_none() && sessions.is_empty() && !scope.all_repos {
             bail!(
                 "refusing unfiltered push to repo-scoped remote {} (mapped to {mapped_repo} in \
                  `[repo_remotes]`) — pass `--repo {mapped_repo}`, `--current-repo`, `--sessions`, \
                  or `--all-repos`",
                 target.label()
             );
+        }
+        if let Some(r) = repo_filter {
+            if !mapped_repo.eq_ignore_ascii_case(r) && !scope.all_repos {
+                bail!(
+                    "refusing push for repository {r} to remote {} (mapped to {mapped_repo} in \
+                     `[repo_remotes]`) — target {r}'s own remote or pass `--all-repos`",
+                    target.label()
+                );
+            }
         }
     }
 
@@ -651,8 +660,9 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
                         remote::MAX_COMMIT_RETRIES
                     );
                 }
-                if let Ok(MemoryState::Ready(fresh)) = target.state().await {
-                    if let Ok(fresh_ids) = dataset::ids(&fresh, None).await {
+                match target.state().await {
+                    Ok(MemoryState::Ready(fresh)) => {
+                        let fresh_ids = dataset::ids(&fresh, None).await?;
                         pending_batches = dataset::filter_out_ids(pending_batches, &fresh_ids)?;
                         pending_chunks = pending_batches.iter().map(|b| b.num_rows()).sum();
                         if pending_chunks == 0 {
@@ -667,6 +677,19 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
                             .into());
                         }
                         pending_message = format!("funes push: +{pending_chunks} chunks");
+                    }
+                    Ok(_) => {
+                        bail!(
+                            "remote {} became unavailable while refreshing ids after commit conflict; \
+                             refusing to retry without deduplicating — re-run push",
+                            target.label()
+                        );
+                    }
+                    Err(e) => {
+                        return Err(e.context(format!(
+                            "refreshing {} after commit conflict; refusing to retry without deduplicating",
+                            target.label()
+                        )));
                     }
                 }
             }

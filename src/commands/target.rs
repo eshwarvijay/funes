@@ -200,7 +200,8 @@ pub async fn unpushed(search: &Search, uri: &str) -> Result<Option<Candidates>> 
         return Ok(None);
     };
     let repo_ids = match Config::load().ok().and_then(|c| c.repo_for_remote(uri)) {
-        Some(r) => Some(dataset::ids_for_repo(&local, &r).await?),
+        Some(r) if dataset::has_column(&local, "repo") => Some(dataset::ids_for_repo(&local, &r).await?),
+        Some(_) => Some(std::collections::HashSet::new()),
         None => None,
     };
     let mut pool = search.candidates(&Memory::local(), &|_| ()).await?;
