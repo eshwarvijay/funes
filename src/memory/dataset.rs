@@ -1246,6 +1246,260 @@ pub(crate) async fn fill_vectors(ds: &Dataset, ids: &[&str], vectors: &[Vec<f32>
     Ok(Arc::try_unwrap(ds).unwrap_or_else(|shared| (*shared).clone()))
 }
 
+/// Minimal row projection for repairing empty `repo` values on stored chunks without exposing
+/// Arrow/Lance types outside `memory/dataset.rs`.
+#[derive(Clone, Debug)]
+pub(crate) struct RepairRow {
+    pub id: String,
+    pub session_id: String,
+    pub turn_uuid: String,
+    pub seq: i64,
+    pub block_idx: i64,
+    pub split_idx: i64,
+    pub role: String,
+    pub block_type: String,
+    pub tool_name: Option<String>,
+    pub cwd: Option<String>,
+    pub text: String,
+}
+
+/// Minimal row handle for unembedded chunks awaiting vector encoding.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingRow {
+    pub row_id: u64,
+    pub session_id: String,
+    pub block_type: String,
+}
+
+/// Scan unembedded rows (`vector IS NULL`), optionally scoped to rows whose `repo` matches
+/// `repo_filter` (validated via [`crate::traces::repo::validate_repo`]).
+pub(crate) async fn pending_embedding_rows(ds: &Dataset, repo_filter: Option<&str>) -> Result<Vec<PendingRow>> {
+    match repo_filter {
+        None => {
+            let mut out = Vec::new();
+            for batch in scan_rows_with_ids(ds, &["session_id", "block_type"], Some(UNEMBEDDED)).await? {
+                let (sessions, block_types) = (strs(&batch, "session_id"), strs(&batch, "block_type"));
+                let rids = row_ids(&batch)?;
+                for i in 0..batch.num_rows() {
+                    out.push(PendingRow {
+                        row_id: rids.get(i),
+                        session_id: sessions.get(i).to_string(),
+                        block_type: block_types.get(i).to_string(),
+                    });
+                }
+            }
+            Ok(out)
+        }
+        Some(target) => {
+            let target = crate::traces::repo::validate_repo(target)?;
+            if !has_column(ds, "repo") {
+                return Ok(Vec::new());
+            }
+            let filter = format!("{UNEMBEDDED} AND repo IS NOT NULL AND repo != ''");
+            let mut out = Vec::new();
+            for batch in scan_rows_with_ids(ds, &["session_id", "block_type", "repo"], Some(&filter)).await? {
+                let (sessions, block_types, repos) = (
+                    strs(&batch, "session_id"),
+                    strs(&batch, "block_type"),
+                    strs(&batch, "repo"),
+                );
+                let rids = row_ids(&batch)?;
+                for i in 0..batch.num_rows() {
+                    if crate::traces::repo::matches_repo(repos.get(i), target) {
+                        out.push(PendingRow {
+                            row_id: rids.get(i),
+                            session_id: sessions.get(i).to_string(),
+                            block_type: block_types.get(i).to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// Scan only rows whose `repo` is empty (`repo = ''` or `NULL`), projecting the minimal metadata
+/// and `tool_use` text columns needed to infer repository attribution.
+pub(crate) async fn unattributed_repair_rows(ds: &Dataset) -> Result<Vec<RepairRow>> {
+    if !has_column(ds, "repo") {
+        return Ok(Vec::new());
+    }
+    let mut cols = vec![
+        "id",
+        "session_id",
+        "turn_uuid",
+        "seq",
+        "block_idx",
+        "split_idx",
+        "role",
+        "block_type",
+        "text",
+    ];
+    if has_column(ds, "tool_name") {
+        cols.push("tool_name");
+    }
+    if has_column(ds, "cwd") {
+        cols.push("cwd");
+    }
+    let mut out = Vec::new();
+    for batch in scan_rows(ds, &cols, Some("repo = '' OR repo IS NULL"), None).await? {
+        let (id, session_id, turn_uuid, role, block_type, tool_name, text, cwd) = (
+            strs(&batch, "id"),
+            strs(&batch, "session_id"),
+            strs(&batch, "turn_uuid"),
+            strs(&batch, "role"),
+            strs(&batch, "block_type"),
+            strs(&batch, "tool_name"),
+            strs(&batch, "text"),
+            strs(&batch, "cwd"),
+        );
+        let (seq, block_idx, split_idx) = (
+            ints(&batch, "seq"),
+            ints(&batch, "block_idx"),
+            ints(&batch, "split_idx"),
+        );
+        for i in 0..batch.num_rows() {
+            out.push(RepairRow {
+                id: id.get(i).to_string(),
+                session_id: session_id.get(i).to_string(),
+                turn_uuid: turn_uuid.get(i).to_string(),
+                seq: seq.get(i),
+                block_idx: block_idx.get(i),
+                split_idx: split_idx.get(i),
+                role: role.get(i).to_string(),
+                block_type: block_type.get(i).to_string(),
+                tool_name: tool_name.opt(i).map(str::to_string),
+                cwd: cwd.opt(i).map(str::to_string),
+                text: text.get(i).to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Lightweight stub of an already-attributed turn in a session undergoing partial repo repair,
+/// preserving exact `user` turn-group boundaries without scanning `text` or `vector`.
+#[derive(Clone, Debug)]
+pub(crate) struct AttributedTurnStub {
+    pub session_id: String,
+    pub turn_uuid: String,
+    pub seq: i64,
+    pub role: String,
+    pub has_non_tool_result: bool,
+    pub repo: String,
+}
+
+/// Already-attributed turn stubs among `session_ids`, so partial session repair preserves exact
+/// `user` turn-group boundaries and strict multi-repo isolation.
+pub(crate) async fn attributed_turn_stubs(
+    ds: &Dataset,
+    session_ids: &[&str],
+) -> Result<HashMap<String, Vec<AttributedTurnStub>>> {
+    if session_ids.is_empty() || !has_column(ds, "repo") {
+        return Ok(HashMap::new());
+    }
+    let mut by_turn: BTreeMap<(String, String), AttributedTurnStub> = BTreeMap::new();
+    for chunk_sids in session_ids.chunks(100) {
+        let pred = format!(
+            "{} AND repo IS NOT NULL AND repo != ''",
+            in_list("session_id", chunk_sids.iter().copied())
+        );
+        for batch in scan_rows(
+            ds,
+            &["session_id", "turn_uuid", "seq", "role", "block_type", "repo"],
+            Some(&pred),
+            None,
+        )
+        .await?
+        {
+            let (sessions, turns, roles, block_types, repos) = (
+                strs(&batch, "session_id"),
+                strs(&batch, "turn_uuid"),
+                strs(&batch, "role"),
+                strs(&batch, "block_type"),
+                strs(&batch, "repo"),
+            );
+            let seqs = ints(&batch, "seq");
+            for i in 0..batch.num_rows() {
+                let sid = sessions.get(i).to_string();
+                let tid = turns.get(i).to_string();
+                let non_tr = block_types.get(i) != "tool_result";
+                let stub = by_turn
+                    .entry((sid.clone(), tid.clone()))
+                    .or_insert_with(|| AttributedTurnStub {
+                        session_id: sid,
+                        turn_uuid: tid,
+                        seq: seqs.get(i),
+                        role: roles.get(i).to_string(),
+                        has_non_tool_result: non_tr,
+                        repo: repos.get(i).to_string(),
+                    });
+                stub.seq = stub.seq.min(seqs.get(i));
+                stub.has_non_tool_result |= non_tr;
+            }
+        }
+    }
+    let mut out: HashMap<String, Vec<AttributedTurnStub>> = HashMap::new();
+    for stub in by_turn.into_values() {
+        out.entry(stub.session_id.clone()).or_default().push(stub);
+    }
+    Ok(out)
+}
+
+/// Update `repo` in place on matched `id`s whose stored `repo` is currently `""` (or `NULL`),
+/// validating every replacement `repo` via [`crate::traces::repo::validate_repo`].
+///
+/// Uses Lance 15 `MergeInsertWriteMode::RewriteColumns` with `WhenMatched::update_if` so only the
+/// `repo` column of touched fragments is rewritten: `vector`, `text`, row offsets, and FTS/vector
+/// indexes remain untouched.
+pub(crate) async fn fill_repos(ds: &Dataset, updates: &[(&str, &str)]) -> Result<Dataset> {
+    if updates.is_empty() {
+        return Ok(ds.clone());
+    }
+    let mut seen_ids = HashSet::with_capacity(updates.len());
+    let mut ids = Vec::with_capacity(updates.len());
+    let mut repos = Vec::with_capacity(updates.len());
+    for &(id, new_repo) in updates {
+        if id.is_empty() {
+            anyhow::bail!("cannot repair repo for an empty chunk id");
+        }
+        let validated = crate::traces::repo::validate_repo(new_repo)?;
+        if seen_ids.insert(id) {
+            ids.push(id);
+            repos.push(validated);
+        }
+    }
+
+    let mut working = ds.clone();
+    if !has_column(&working, "repo") {
+        let model = embedding_model(&working)?;
+        ensure_columns(&mut working, &schema(model)).await?;
+    }
+
+    let fields = Schema::from(working.schema());
+    let source_schema = Arc::new(Schema::new(vec![
+        fields.field_with_name("id")?.clone(),
+        fields.field_with_name("repo")?.clone(),
+    ]));
+    let source = RecordBatch::try_new(
+        source_schema.clone(),
+        vec![Arc::new(StringArray::from(ids)), Arc::new(StringArray::from(repos))],
+    )?;
+    let reader = RecordBatchIterator::new(vec![Ok(source)], source_schema);
+    let condition = WhenMatched::update_if(&working, "target.repo IS NULL OR target.repo = ''")
+        .context("building repo repair predicate")?;
+    let (updated, _stats) = MergeInsertBuilder::try_new(Arc::new(working), vec!["id".to_string()])?
+        .when_matched(condition)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()?
+        .execute_reader(reader)
+        .await
+        .context("repairing chunk repo column")?;
+    Ok(Arc::try_unwrap(updated).unwrap_or_else(|shared| (*shared).clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2416,5 +2670,106 @@ mod tests {
         // Dropping every id yields an empty Vec.
         let drop_all = HashSet::from([all_chunks[0].id.clone(), all_chunks[1].id.clone()]);
         assert!(filter_out_ids(remaining, &drop_all).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fill_repos_rewrites_utf8_column_in_place_preserving_vectors_fts_and_existing_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = table_uri(dir.path());
+        let t = turns(0, 3);
+        let mut all_chunks = chunk::chunks_from_turns(&t, true);
+        all_chunks[0].repo = String::new();
+        all_chunks[1].repo = "acme/already-set".into();
+        all_chunks[2].repo = String::new();
+
+        let orig_vecs = vectors(all_chunks.len());
+        let batch = build_batch(model::ENGLISH, &all_chunks, Some(&orig_vecs)).unwrap();
+        let mut ds = create(&uri, batch).await.unwrap();
+        build_indexes(&mut ds, |_| {}).await.unwrap();
+        assert!(!fts_needs_refresh(&ds).await.unwrap());
+
+        // Invalid repo strings are rejected fail-closed before touching Lance.
+        for bad in ["", "bad repo", "../evil", "acme/a upstream/b"] {
+            assert!(
+                fill_repos(&ds, &[(all_chunks[0].id.as_str(), bad)]).await.is_err(),
+                "must reject {bad:?}"
+            );
+        }
+
+        // Unattributed scan returns only rows 0 and 2 (never row 1).
+        let unattributed = unattributed_repair_rows(&ds).await.unwrap();
+        let unattr_ids: HashSet<String> = unattributed.into_iter().map(|r| r.id).collect();
+        assert_eq!(
+            unattr_ids,
+            HashSet::from([all_chunks[0].id.clone(), all_chunks[2].id.clone()])
+        );
+
+        // Pass updates for row 0, row 1 (already attributed — must NOT overwrite!), and row 2.
+        let ds = fill_repos(
+            &ds,
+            &[
+                (all_chunks[0].id.as_str(), "acme/repaired"),
+                (all_chunks[1].id.as_str(), "acme/hijack-attempt"),
+                (all_chunks[2].id.as_str(), "acme/repaired"),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ds.count_rows(None).await.unwrap(), 3);
+        assert!(
+            !fts_needs_refresh(&ds).await.unwrap(),
+            "RewriteColumns on `repo` must keep FTS index intact"
+        );
+        assert_eq!(
+            ids_for_repo(&ds, "acme/repaired").await.unwrap(),
+            HashSet::from([all_chunks[0].id.clone(), all_chunks[2].id.clone()])
+        );
+        assert_eq!(
+            ids_for_repo(&ds, "acme/already-set").await.unwrap(),
+            HashSet::from([all_chunks[1].id.clone()]),
+            "existing non-empty repo must never be overwritten"
+        );
+        assert!(ids_for_repo(&ds, "acme/hijack-attempt").await.unwrap().is_empty());
+
+        // Verify stored vectors and text are 100% bit-for-bit identical after `fill_repos`.
+        let scanned = scan_rows(&ds, &["id", "text", "vector"], None, None).await.unwrap();
+        let mut seen = 0usize;
+        for b in &scanned {
+            let ids = strs(b, "id");
+            let texts = strs(b, "text");
+            let vecs = super::vectors(b, "vector");
+            for i in 0..b.num_rows() {
+                let pos = all_chunks.iter().position(|c| c.id == ids.get(i)).unwrap();
+                assert_eq!(texts.get(i), all_chunks[pos].text);
+                assert_eq!(vecs.get(i).unwrap(), orig_vecs[pos]);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 3);
+    }
+
+    #[tokio::test]
+    async fn pending_embedding_rows_scopes_strictly_to_repo_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = table_uri(dir.path());
+        let t = turns(0, 3);
+        let mut all_chunks = chunk::chunks_from_turns(&t, true);
+        all_chunks[0].repo = "Acme/Target-Repo".into();
+        all_chunks[1].repo = "acme/other-repo".into();
+        all_chunks[2].repo = String::new();
+        let ds = create(&uri, build_batch(model::ENGLISH, &all_chunks, None).unwrap())
+            .await
+            .unwrap();
+
+        let all_pending = pending_embedding_rows(&ds, None).await.unwrap();
+        assert_eq!(all_pending.len(), 3);
+
+        let scoped = pending_embedding_rows(&ds, Some("acme/target-repo")).await.unwrap();
+        assert_eq!(scoped.len(), 1);
+        let taken = take_rows(&ds, &[scoped[0].row_id], &["id"]).await.unwrap();
+        assert_eq!(strs(&taken, "id").get(0), all_chunks[0].id);
+
+        assert!(pending_embedding_rows(&ds, Some("bad repo")).await.is_err());
     }
 }

@@ -28,7 +28,32 @@ benchmarks, and tests because it leaves the normal local memory untouched.
 | `pushed/` | Per-remote receipts used to report this host's pending push coverage. |
 | `bound` | The memory this host is bound to, as typed to `funes bind`; absent when the host is local. |
 | `config.toml` | Optional local configuration (`0600` on Unix): `[remotes]` aliases, `[repo_remotes]` per-repository targets, and `[gcs]` transport overrides (managed with `funes config`). |
+| `repo-map.json` | Durable local worktree lease map (`0600` on Unix, guarded by `repo-map.lock`): maps checkout and linked-worktree paths to their authoritative `origin` repository so transcripts drained after worktree removal still attribute cleanly. |
 | `cache/gcs/` | Local whole-file read-through cache for immutable Lance files fetched from `gs://` remotes. |
+
+### Ephemeral worktrees and repository attribution repair
+
+When an agent works in a short-lived `git worktree` that is deleted before background spool hooks
+drain, `funes` consults `$FUNES_HOME/repo-map.json` to recover the checkout's `origin` repository
+(`owner/name`). Live checkouts (and their linked `git worktree list` entries) populate
+`repo-map.json` automatically during `funes index`; worktree orchestrators can also pre-register a
+worktree explicitly without touching `store.lock`:
+
+```bash
+funes config record-worktree /abs/path/to/worktree
+funes config record-worktree /abs/path/to/removed-worktree --from-checkout /abs/path/to/primary
+```
+
+For automated multi-repo workflows, `funes index` also supports:
+
+- `--no-embed` — ingest chunks and refresh text search indexes without loading the embedding model.
+- `--repo <owner/name>` — embed only pending chunks attributed to `<owner/name>` (never overrides
+  the `repo` recorded on ingested turns).
+- `--wait-lock <secs>` — wait up to `0..=300` seconds for `store.lock` instead of exiting
+  immediately with `EX_TEMPFAIL` (`75`) when invoked off-TTY.
+- `--repair-repos` — backfill empty `repo` metadata in place on stored chunks using live `cwd`,
+  `$FUNES_HOME/repo-map.json`, and fail-closed `tool_use` path attribution without re-embedding
+  vectors.
 
 ### Per-repository `.funes.toml` (Trust-On-First-Use)
 

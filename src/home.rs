@@ -54,6 +54,16 @@ pub fn config_file() -> PathBuf {
     dir().join("config.toml")
 }
 
+/// Durable host-local map of worktree paths to their authoritative `owner/name` repository.
+pub fn repo_map_file() -> PathBuf {
+    dir().join("repo-map.json")
+}
+
+/// Advisory lock guarding concurrent reads and writes of `repo-map.json`.
+pub fn repo_map_lock_file() -> PathBuf {
+    dir().join("repo-map.lock")
+}
+
 /// Local read-through cache for immutable Lance files fetched from GCS (`gs://`).
 pub fn gcs_cache_dir() -> PathBuf {
     dir().join("cache/gcs")

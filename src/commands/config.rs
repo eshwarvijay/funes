@@ -11,6 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::config::{self, Config, RepoConfig, STARTER_TEMPLATE};
 use crate::home;
 use crate::memory::{self, Memory};
+use crate::repo_map::{self, RepoMap};
 use crate::traces;
 use crate::ui::prompt::confirm;
 
@@ -202,13 +203,18 @@ pub fn rm_repo(repo: &str) -> Result<String> {
 /// Trust a repository's checked-in `.funes.toml` (`[memory].remote`) and save its mapping into
 /// `$FUNES_HOME/config.toml` `[repo_remotes]`.
 pub fn trust_repo(path: Option<&Path>) -> Result<String> {
-    let dir = match path {
+    let raw_dir = match path {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().context("determining current working directory")?,
     };
-    if !dir.is_dir() {
-        bail!("{} is not a directory", dir.display());
+    if !raw_dir.is_dir() {
+        bail!("{} is not a directory", raw_dir.display());
     }
+    let dir = if raw_dir.is_absolute() {
+        raw_dir
+    } else {
+        std::fs::canonicalize(&raw_dir).with_context(|| format!("resolving {}", raw_dir.display()))?
+    };
     let dir_str = dir.to_string_lossy();
     let repo = traces::repo::origin_of_cwd(&dir_str).ok_or_else(|| {
         anyhow!(
@@ -244,6 +250,73 @@ pub fn trust_repo(path: Option<&Path>) -> Result<String> {
         "{verb} repo remote {repo} = {remote} (from {})\n",
         cfg_path.display()
     ))
+}
+
+/// Record a worktree path's authoritative `origin` repository in `$FUNES_HOME/repo-map.json` so
+/// transcripts drained after worktree teardown still attribute to `owner/name`.
+pub fn record_worktree(path: &Path, from_checkout: Option<&Path>) -> Result<String> {
+    let normalized = repo_map::normalize_abs_key(path)?;
+    let clean_path = std::path::PathBuf::from(&normalized);
+
+    let (origin, paths) = match from_checkout {
+        None => {
+            if !clean_path.is_dir() {
+                bail!(
+                    "{} does not exist or is not a directory (pass `--from-checkout <CHECKOUT>` to register a removed worktree path)",
+                    clean_path.display()
+                );
+            }
+            let (origin, _, paths) = repo_map::verified_live_checkout(&clean_path)?;
+            (origin, paths)
+        }
+        Some(checkout) => {
+            if !checkout.is_dir() {
+                bail!("`--from-checkout` {} is not an existing directory", checkout.display());
+            }
+            let checkout_abs = if checkout.is_absolute() {
+                checkout.to_path_buf()
+            } else {
+                std::fs::canonicalize(checkout)
+                    .with_context(|| format!("resolving `--from-checkout` {}", checkout.display()))?
+            };
+            let (checkout_origin, checkout_canonical_top, _) = repo_map::verified_live_checkout(&checkout_abs)?;
+            if clean_path.exists() {
+                let (path_origin, _, path_tops) = repo_map::verified_live_checkout(&clean_path)?;
+                if !path_origin.eq_ignore_ascii_case(&checkout_origin) {
+                    bail!(
+                        "worktree {} belongs to {path_origin}, which does not match `--from-checkout` {} ({checkout_origin})",
+                        clean_path.display(),
+                        checkout.display()
+                    );
+                }
+                (checkout_origin, path_tops)
+            } else {
+                if checkout_canonical_top.starts_with(&clean_path) || checkout_abs.starts_with(&clean_path) {
+                    bail!(
+                        "refusing to record ancestor directory {} above checkout {}",
+                        clean_path.display(),
+                        checkout_canonical_top.display()
+                    );
+                }
+                let mut paths = vec![clean_path.clone()];
+                if let (Some(parent), Some(name)) = (clean_path.parent(), clean_path.file_name()) {
+                    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                        let canon_target = canon_parent.join(name);
+                        if !checkout_canonical_top.starts_with(&canon_target)
+                            && canon_target != clean_path
+                            && !paths.contains(&canon_target)
+                        {
+                            paths.push(canon_target);
+                        }
+                    }
+                }
+                (checkout_origin, paths)
+            }
+        }
+    };
+
+    RepoMap::record_paths(&paths, &origin)?;
+    Ok(format!("recorded worktree {} -> {origin}\n", clean_path.display()))
 }
 
 /// Resolve `repo` to its trusted remote URI from `$FUNES_HOME/config.toml` `[repo_remotes]`.

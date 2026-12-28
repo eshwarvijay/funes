@@ -120,6 +120,25 @@ enum Cmd {
         /// A memory keeps the model it was created with, so an existing English memory refuses it.
         #[arg(long, conflicts_with = "check")]
         multilingual: bool,
+        /// Write chunks and search text indexes without loading the embedder or encoding vectors.
+        #[arg(long, conflicts_with = "check")]
+        no_embed: bool,
+        /// Embed only pending chunks whose `repo` matches `OWNER/NAME` (never overrides the `repo`
+        /// recorded on ingested turns).
+        #[arg(long, value_name = "OWNER/NAME", conflicts_with = "check")]
+        repo: Option<String>,
+        /// Wait up to `SECS` (`0..=300`) for `store.lock` before exiting with `EX_TEMPFAIL` (75).
+        #[arg(
+            long,
+            value_name = "SECS",
+            conflicts_with = "check",
+            value_parser = clap::value_parser!(u64).range(0..=300)
+        )]
+        wait_lock: Option<u64>,
+        /// Repair empty `repo` values on stored chunks in place using live `cwd`, `~/.funes/repo-map.json`,
+        /// and fail-closed `tool_use` path attribution.
+        #[arg(long, conflicts_with = "check")]
+        repair_repos: bool,
     },
     /// Find a literal string everywhere in one session — exhaustive, unranked.
     Scan {
@@ -373,6 +392,15 @@ enum ConfigAction {
         #[arg(value_name = "PATH")]
         path: Option<PathBuf>,
     },
+    /// Record a worktree path's authoritative `origin` repository in `~/.funes/repo-map.json`.
+    RecordWorktree {
+        /// Absolute path to the worktree checkout.
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Live git checkout to resolve `origin` from when registering a worktree path explicitly.
+        #[arg(long, value_name = "CHECKOUT")]
+        from_checkout: Option<PathBuf>,
+    },
 }
 
 // Flattened into every ask agent so they share the question positional and the read `--memory`
@@ -586,6 +614,10 @@ async fn run() -> Result<()> {
             limit,
             yes,
             multilingual,
+            no_embed,
+            repo,
+            wait_lock,
+            repair_repos,
         } => {
             index::run(index::IndexArgs {
                 path,
@@ -595,6 +627,10 @@ async fn run() -> Result<()> {
                 limit,
                 yes,
                 multilingual,
+                no_embed,
+                repo,
+                wait_lock,
+                repair_repos,
             })
             .await
         }
@@ -653,6 +689,9 @@ async fn run() -> Result<()> {
                 ConfigAction::SetRepo { repo, remote } => config::set_repo(&repo, &remote)?,
                 ConfigAction::RmRepo { repo } => config::rm_repo(&repo)?,
                 ConfigAction::TrustRepo { path } => config::trust_repo(path.as_deref())?,
+                ConfigAction::RecordWorktree { path, from_checkout } => {
+                    config::record_worktree(&path, from_checkout.as_deref())?
+                }
             };
             print!("{out}");
             Ok(())
@@ -797,6 +836,48 @@ mod tests {
                 action: super::ConfigAction::TrustRepo { path: Some(ref p) }
             } if p == std::path::Path::new("/tmp/my-repo")
         ));
+        let cli = Cli::try_parse_from([
+            "funes",
+            "config",
+            "record-worktree",
+            "/tmp/wt-1",
+            "--from-checkout",
+            "/tmp/primary",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::RecordWorktree {
+                    ref path,
+                    from_checkout: Some(ref c),
+                }
+            } if path == std::path::Path::new("/tmp/wt-1") && c == std::path::Path::new("/tmp/primary")
+        ));
+        let cli = Cli::try_parse_from([
+            "funes",
+            "index",
+            "--no-embed",
+            "--repo",
+            "acme/app",
+            "--wait-lock",
+            "30",
+            "--repair-repos",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Index {
+                no_embed: true,
+                repo: Some(ref r),
+                wait_lock: Some(30),
+                repair_repos: true,
+                yes: true,
+                ..
+            } if r == "acme/app"
+        ));
+        assert!(Cli::try_parse_from(["funes", "index", "--wait-lock", "301"]).is_err());
     }
 
     #[test]

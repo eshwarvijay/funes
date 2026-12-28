@@ -184,7 +184,15 @@ fn open_repo_config_no_follow(path: &Path) -> Result<Option<std::fs::File>> {
 
 /// Discover and validate `<git-root>/.funes.toml` for the git repository containing `cwd`.
 pub fn discover_repo_config(cwd: &Path) -> Result<Option<(PathBuf, RepoConfig)>> {
-    let cwd_str = cwd.to_string_lossy();
+    let abs = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(base) => base.join(cwd),
+            Err(_) => return Ok(None),
+        }
+    };
+    let cwd_str = abs.to_string_lossy();
     let Some(root) = traces::repo::top_level_of_cwd(&cwd_str) else {
         return Ok(None);
     };

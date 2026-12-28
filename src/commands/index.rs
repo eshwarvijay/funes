@@ -15,10 +15,11 @@ use crate::inference::{self, embed_batched, Embedder};
 use crate::memory::dataset::{self, build_batch, model};
 use crate::memory::lock;
 use crate::memory::Memory;
+use crate::repo_map::{self, RepoMap};
 use crate::traces::spool;
 use crate::traces::{self, repo, source};
 use crate::ui::prompt::confirm;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use lance::Dataset;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -27,10 +28,35 @@ use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Take the memory lock. An interactive caller (a human at `funes index`/`funes add`) waits out a
-/// brief contention — up to 3 retries, 5s apart — since a memory operation rarely runs long; an
-/// automated run (a hook) bails at once and re-sweeps next turn.
-async fn acquire_lock(interactive: bool) -> Result<lock::MemoryLock> {
+/// Upper bound on `--wait-lock <SECS>`.
+const MAX_WAIT_LOCK_SECS: u64 = 300;
+
+/// Take the memory lock. With `wait_lock = None`, an interactive caller waits up to 3 retries
+/// (5s apart) while an automated hook bails immediately; with `wait_lock = Some(secs)`, polls up
+/// to `secs` (`0..=300`) before returning [`lock::Busy`].
+async fn acquire_lock(interactive: bool, wait_lock: Option<u64>) -> Result<lock::MemoryLock> {
+    if let Some(secs) = wait_lock {
+        if secs > MAX_WAIT_LOCK_SECS {
+            bail!("`--wait-lock` must be between 0 and {MAX_WAIT_LOCK_SECS} seconds, got {secs}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut warned = false;
+        loop {
+            if let Some(l) = lock::MemoryLock::try_acquire()? {
+                return Ok(l);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(lock::Busy.into());
+            }
+            if !warned {
+                eprintln!("funes: another memory operation is in progress; waiting up to {secs}s for lock…");
+                warned = true;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(250))).await;
+        }
+    }
+
     let retries = if interactive { 3 } else { 0 };
     for attempt in 0..=retries {
         if let Some(l) = lock::MemoryLock::try_acquire()? {
@@ -56,6 +82,19 @@ pub struct IndexArgs {
     pub limit: Option<usize>,
     pub yes: bool,
     pub multilingual: bool,
+    pub no_embed: bool,
+    pub repo: Option<String>,
+    pub wait_lock: Option<u64>,
+    pub repair_repos: bool,
+}
+
+#[derive(Clone, Default)]
+struct IndexOptions {
+    no_thinking: bool,
+    no_embed: bool,
+    repo_filter: Option<String>,
+    wait_lock: Option<u64>,
+    repair_repos: bool,
 }
 
 /// `funes index`: validate a path, or index a path, one integration's spool, or every spool. A
@@ -70,7 +109,20 @@ pub async fn run(args: IndexArgs) -> Result<()> {
         limit,
         yes,
         multilingual,
+        no_embed,
+        repo,
+        wait_lock,
+        repair_repos,
     } = args;
+    if let Some(secs) = wait_lock {
+        if secs > MAX_WAIT_LOCK_SECS {
+            bail!("`--wait-lock` must be between 0 and {MAX_WAIT_LOCK_SECS} seconds, got {secs}");
+        }
+    }
+    let repo_filter = match repo {
+        Some(r) => Some(repo::validate_repo(&r)?.to_string()),
+        None => None,
+    };
     // `--harness` selects a spool; a path's turns name their own harness.
     if let (Some(p), Some(_)) = (&path, &harness) {
         return Err(anyhow!(
@@ -86,6 +138,7 @@ pub async fn run(args: IndexArgs) -> Result<()> {
         }
         return Ok(());
     }
+    let standalone_allowed = repair_repos || repo_filter.is_some();
     let budgeted = path.is_none();
     let roots: Vec<PathBuf> = match (path, harness) {
         (Some(p), _) if PathBuf::from(&p).exists() => vec![PathBuf::from(p)],
@@ -103,22 +156,26 @@ pub async fn run(args: IndexArgs) -> Result<()> {
             }
         },
         // No target at all: index every spool — but only in a terminal. An automated run (no TTY)
-        // must name a target, so a session-end hook indexes just its own spool — a Claude
-        // session-end shouldn't pull in Codex or pi sessions.
+        // must name a target unless running standalone `--repair-repos` or `--repo` embedding.
         (None, None) => {
             if !std::io::stdin().is_terminal() {
-                return Err(anyhow!(
-                    "automated `funes index` needs a target — pass a path or `--harness <id>`; \
-                     refusing to index every spool unattended"
-                ));
+                if standalone_allowed {
+                    Vec::new()
+                } else {
+                    return Err(anyhow!(
+                        "automated `funes index` needs a target — pass a path or `--harness <id>`; \
+                         refusing to index every spool unattended"
+                    ));
+                }
+            } else {
+                spool::spools()
             }
-            spool::spools()
         }
     };
     if multilingual {
-        ensure_local_memory(model::MULTILINGUAL).await?;
+        ensure_local_memory_with_wait(model::MULTILINGUAL, wait_lock).await?;
     }
-    if roots.is_empty() {
+    if roots.is_empty() && !standalone_allowed {
         println!(
             "no agent converts its sessions here yet — `funes add <agent>` sets that up, \
              and funes indexes what lands in {}.",
@@ -126,10 +183,22 @@ pub async fn run(args: IndexArgs) -> Result<()> {
         );
         return Ok(());
     }
+    let opts = IndexOptions {
+        no_thinking,
+        no_embed,
+        repo_filter,
+        wait_lock,
+        repair_repos,
+    };
+    let sources = roots
+        .iter()
+        .map(|p| source::open(p, limit))
+        .collect::<Result<Vec<_>>>()?;
     if budgeted {
-        run_index_budgeted(&roots, no_thinking, limit, yes).await
+        let finish = if yes { Finish::All } else { Finish::Ask };
+        run_budgeted(sources, opts, finish).await
     } else {
-        run_index_roots(&roots, no_thinking, limit, yes).await
+        index_sources(sources, opts, yes).await
     }
 }
 
@@ -143,8 +212,12 @@ pub async fn local_memory_model() -> Result<Option<inference::EmbeddingModel>> {
 }
 
 pub async fn ensure_local_memory(model: inference::EmbeddingModel) -> Result<()> {
+    ensure_local_memory_with_wait(model, None).await
+}
+
+async fn ensure_local_memory_with_wait(model: inference::EmbeddingModel, wait_lock: Option<u64>) -> Result<()> {
     std::fs::create_dir_all(home::dir())?;
-    let _lock = acquire_lock(std::io::stdin().is_terminal()).await?;
+    let _lock = acquire_lock(std::io::stdin().is_terminal(), wait_lock).await?;
     match local_memory_model().await? {
         Some(current) if current != model => Err(anyhow!(
             "the local memory is embedded with {}, not {}: a memory keeps the model it was created with",
@@ -384,10 +457,19 @@ struct Indexer {
     ds: Option<Dataset>,
     /// [`stored_ids`] at open plus everything written this run — the dedup baseline for new chunks.
     existing: HashSet<String>,
-    embedder: Box<dyn Embedder>,
+    model: inference::EmbeddingModel,
+    embedder: Option<Box<dyn Embedder>>,
     include_thinking: bool,
-    /// cwd → resolved `repo` value, so each distinct checkout runs `git` once across the run.
-    repo_cache: HashMap<String, String>,
+    repo_filter: Option<String>,
+    repair_repos: bool,
+    /// cwd → `(chunk_repo, authoritative_origin)` so each distinct checkout runs `git` once.
+    repo_cache: HashMap<String, (String, Option<String>)>,
+    /// Live directory → authoritative `origin_of_cwd` cache for `tool_use` probes and repair.
+    origin_cache: HashMap<PathBuf, Option<String>>,
+    /// Durable worktree lease map loaded at open and updated as live checkouts are encountered.
+    repo_map: RepoMap,
+    /// Canonical git top-level roots already persisted to `repo-map.json` during this run.
+    recorded_worktree_roots: HashSet<PathBuf>,
     state: HashMap<String, UnitState>,
     state_path: PathBuf,
     coverage_path: PathBuf,
@@ -453,12 +535,12 @@ fn collect_units(sources: &[Box<dyn source::TraceSource>]) -> Result<Vec<(usize,
 
 impl Indexer {
     /// Acquire the memory lock, open (or plan to create) the dataset, load incremental state, bring
-    /// up the embedder, and enumerate `sources`' units.
-    async fn open(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: bool) -> Result<Indexer> {
+    /// up the embedder (unless `opts.no_embed`), and enumerate `sources`' units.
+    async fn open(sources: Vec<Box<dyn source::TraceSource>>, opts: IndexOptions) -> Result<Indexer> {
         std::fs::create_dir_all(home::dir())?;
         let interactive = std::io::stdin().is_terminal();
         // Held for the whole run so the stored-id read and the appends see one stable version.
-        let _lock = acquire_lock(interactive).await?;
+        let _lock = acquire_lock(interactive, opts.wait_lock).await?;
 
         let uri = dataset::table_uri(home::memory_dir());
         let ds = Memory::local().dataset().await?;
@@ -491,10 +573,18 @@ impl Indexer {
                 .unwrap_or_default()
         };
 
-        let embedder: Box<dyn Embedder> = inference::embedder(model)?;
+        let embedder = if opts.no_embed {
+            None
+        } else {
+            Some(inference::embedder(model)?)
+        };
+        let repo_map = RepoMap::load().unwrap_or_else(|e| {
+            eprintln!("funes: warning: ignoring unreadable repo-map.json: {e:#}");
+            RepoMap::default()
+        });
 
         let units = collect_units(&sources)?;
-        if !no_thinking {
+        if !opts.no_thinking {
             // A retained spool's completion stamp may have omitted thinking.
             for (_, unit) in &units {
                 if state.get(&unit.key).is_some_and(|entry| entry.refused.is_none())
@@ -504,23 +594,31 @@ impl Indexer {
                 }
             }
         }
-        // A unit can be deleted between sweeps.
-        retire_vanished_units(&coverage_path, &sources)?;
-        write_index_coverage(&coverage_path, &sources, &units, &state)?;
+        if !sources.is_empty() {
+            // A unit can be deleted between sweeps.
+            retire_vanished_units(&coverage_path, &sources)?;
+            write_index_coverage(&coverage_path, &sources, &units, &state)?;
+        }
 
         Ok(Indexer {
             uri,
             ds,
             existing,
+            model,
             embedder,
-            include_thinking: !no_thinking,
+            include_thinking: !opts.no_thinking,
+            repo_filter: opts.repo_filter,
+            repair_repos: opts.repair_repos,
             repo_cache: HashMap::new(),
+            origin_cache: HashMap::new(),
+            repo_map,
+            recorded_worktree_roots: HashSet::new(),
             state,
             state_path,
             coverage_path,
             first_index,
             interactive,
-            work_remaining: false,
+            work_remaining: opts.no_embed,
             _lock,
             sources,
             units,
@@ -639,17 +737,71 @@ impl Indexer {
         };
         let (sessions, label) = unit_summary(turns, &key);
         let mut chunks = chunk::chunks_from_turns(turns, self.include_thinking);
-        let mut repo_by_turn: HashMap<(&str, &str), String> = HashMap::new();
-        for t in turns {
-            if let Some(cwd) = &t.cwd {
+
+        // Resolve each turn's `cwd` (live checkout -> auto-register worktrees; deleted -> repo-map),
+        // then run fail-closed `tool_use` path attribution per session for any unresolved turns.
+        let mut turn_repos: Vec<(String, Option<String>)> = Vec::with_capacity(turns.len());
+        let mut by_session: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (ti, t) in turns.iter().enumerate() {
+            let resolved = match &t.cwd {
+                Some(cwd) => self.repo_for_with_origin(cwd),
+                None => (String::new(), None),
+            };
+            turn_repos.push(resolved);
+            by_session.entry(t.session_id.as_str()).or_default().push(ti);
+        }
+
+        for turn_indices in by_session.values() {
+            let has_unresolved = turn_indices.iter().any(|&ti| turn_repos[ti].0.is_empty());
+            let has_tool_use = turn_indices
+                .iter()
+                .any(|&ti| turns[ti].blocks.iter().any(|b| b.block_type == "tool_use"));
+            if !has_unresolved || !has_tool_use {
+                continue;
+            }
+            let attr_turns: Vec<repo::AttributionTurn<'_>> = turn_indices
+                .iter()
+                .map(|&ti| {
+                    let existing = turn_repos[ti]
+                        .1
+                        .as_deref()
+                        .or_else(|| (!turn_repos[ti].0.is_empty()).then_some(turn_repos[ti].0.as_str()));
+                    repo::AttributionTurn {
+                        role: turns[ti].role.as_str(),
+                        resolved_repo: existing,
+                        blocks: turns[ti]
+                            .blocks
+                            .iter()
+                            .map(|b| repo::AttributionBlock {
+                                block_type: b.block_type.as_str(),
+                                text: b.text.as_str(),
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            let inferred = self.infer_session_tool_use_repos(&attr_turns, &[]);
+            for (pos, inf) in inferred.into_iter().enumerate() {
+                if let Some(r) = inf {
+                    let ti = turn_indices[pos];
+                    if turn_repos[ti].0.is_empty() {
+                        turn_repos[ti] = (r.clone(), Some(r));
+                    }
+                }
+            }
+        }
+
+        let mut repo_by_turn: HashMap<(&str, &str), &str> = HashMap::with_capacity(turns.len());
+        for (ti, t) in turns.iter().enumerate() {
+            if !turn_repos[ti].0.is_empty() {
                 repo_by_turn
                     .entry((t.session_id.as_str(), t.turn_uuid.as_str()))
-                    .or_insert_with(|| self.repo_for(cwd));
+                    .or_insert(turn_repos[ti].0.as_str());
             }
         }
         for c in &mut chunks {
             if let Some(repo) = repo_by_turn.get(&(c.session_id.as_str(), c.turn_uuid.as_str())) {
-                c.repo.clone_from(repo);
+                c.repo = (*repo).to_string();
             }
         }
         let total_chunks = chunks.len();
@@ -724,12 +876,351 @@ impl Indexer {
         Ok(consumed)
     }
 
-    /// [`repo::of_cwd`], cached so each distinct checkout runs `git` once across the run.
-    fn repo_for(&mut self, cwd: &str) -> String {
-        self.repo_cache
-            .entry(cwd.to_string())
-            .or_insert_with(|| repo::of_cwd(cwd))
-            .clone()
+    /// Resolve `cwd` to `(chunk_repo, authoritative_origin)`, auto-populating `repo-map.json`
+    /// once per unique live git top-level and falling back to `repo_map.resolve_deleted` when
+    /// `cwd` no longer exists on disk.
+    fn repo_for_with_origin(&mut self, cwd: &str) -> (String, Option<String>) {
+        if let Some(cached) = self.repo_cache.get(cwd) {
+            return cached.clone();
+        }
+        let path = Path::new(cwd);
+        let resolved = if path.is_dir() {
+            let all = repo::of_cwd(cwd);
+            let origin = if all.is_empty() {
+                None
+            } else {
+                let orig = repo::origin_of_cwd(cwd).filter(|r| repo::validate_repo(r).is_ok());
+                if let Some(ref origin_id) = orig {
+                    self.record_live_worktrees_once(path, origin_id);
+                }
+                orig
+            };
+            (all, origin)
+        } else if !path.exists() {
+            match self.repo_map.resolve_deleted(cwd) {
+                Some(origin) => (origin.clone(), Some(origin)),
+                None => (String::new(), None),
+            }
+        } else {
+            (String::new(), None)
+        };
+        self.repo_cache.insert(cwd.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn origin_for_live_dir(&mut self, dir: &Path) -> Option<String> {
+        if let Some(cached) = self.origin_cache.get(dir) {
+            return cached.clone();
+        }
+        let res = dir
+            .to_str()
+            .and_then(repo::origin_of_cwd)
+            .filter(|r| repo::validate_repo(r).is_ok());
+        if let Some(ref origin_id) = res {
+            self.record_live_worktrees_once(dir, origin_id);
+        }
+        self.origin_cache.insert(dir.to_path_buf(), res.clone());
+        res
+    }
+
+    fn record_live_worktrees_once(&mut self, dir: &Path, origin_id: &str) {
+        let Some(dir_str) = dir.to_str() else {
+            return;
+        };
+        let Some(top) = repo::top_level_of_cwd(dir_str) else {
+            return;
+        };
+        let canonical_top = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
+        let is_new_root = self.recorded_worktree_roots.insert(canonical_top.clone());
+
+        let mut paths = Vec::new();
+        if is_new_root {
+            paths.push(canonical_top.clone());
+            if top != canonical_top {
+                paths.push(top);
+            }
+            for wt in repo::worktrees_of_cwd(dir_str) {
+                if !paths.contains(&wt) {
+                    paths.push(wt.clone());
+                }
+                if let Ok(canon_wt) = std::fs::canonicalize(&wt) {
+                    if !paths.contains(&canon_wt) {
+                        paths.push(canon_wt);
+                    }
+                }
+            }
+        }
+        if let Some(logical) = repo_map::logical_top_level(dir, &canonical_top) {
+            if !paths.contains(&logical) && self.recorded_worktree_roots.insert(logical.clone()) {
+                paths.push(logical);
+            }
+        }
+        if !paths.is_empty() {
+            let _ = self.repo_map.insert_in_memory(&paths, origin_id);
+            let _ = RepoMap::record_paths(&paths, origin_id);
+        }
+    }
+
+    fn infer_session_tool_use_repos(
+        &mut self,
+        turns: &[repo::AttributionTurn<'_>],
+        prior_session_repos: &[String],
+    ) -> Vec<Option<String>> {
+        // Split borrows cleanly: `origin_cache` / `recorded_worktree_roots` for live probes vs
+        // `repo_map` for deleted paths.
+        let mut live_probes: Vec<PathBuf> = Vec::new();
+        for t in turns {
+            for b in &t.blocks {
+                if b.block_type == "tool_use" {
+                    for raw in repo::extract_tool_use_paths(b.text) {
+                        let p = Path::new(&raw);
+                        if p.exists() {
+                            if let Some(d) = if p.is_dir() { Some(p) } else { p.parent() } {
+                                if !live_probes.iter().any(|x| x == d) && live_probes.len() < repo::MAX_TOOL_DIR_PROBES
+                                {
+                                    live_probes.push(d.to_path_buf());
+                                }
+                            }
+                        } else if let Some(parent) = p.parent() {
+                            if parent.is_dir()
+                                && !live_probes.iter().any(|x| x == parent)
+                                && live_probes.len() < repo::MAX_TOOL_DIR_PROBES
+                            {
+                                live_probes.push(parent.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for dir in live_probes {
+            let _ = self.origin_for_live_dir(&dir);
+        }
+
+        let origin_cache = &self.origin_cache;
+        let repo_map = &self.repo_map;
+        repo::infer_turn_repos_from_tool_use_with_prior(
+            turns,
+            prior_session_repos,
+            |dir| origin_cache.get(dir).and_then(Clone::clone),
+            |del| del.to_str().and_then(|s| repo_map.resolve_deleted(s)),
+        )
+    }
+
+    /// Scan unattributed chunks (`repo == ""`) in the local dataset, resolve each session via
+    /// live `cwd` → `repo-map.json` → fail-closed `tool_use` path attribution, and patch `repo`
+    /// in place without re-encoding vectors.
+    async fn repair_unattributed_repos(&mut self) -> Result<(u64, u64)> {
+        let Some(ds) = self.ds.take() else {
+            println!("repaired repo attribution: 0 chunk(s) across 0 session(s)");
+            return Ok((0, 0));
+        };
+        let rows = match dataset::unattributed_repair_rows(&ds).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.ds = Some(ds);
+                return Err(e);
+            }
+        };
+        if rows.is_empty() {
+            self.ds = Some(ds);
+            println!("repaired repo attribution: 0 chunk(s) across 0 session(s)");
+            return Ok((0, 0));
+        }
+
+        struct ReconstructedBlock {
+            block_type: String,
+            tool_name: Option<String>,
+            splits: BTreeMap<i64, String>,
+        }
+
+        #[derive(Default)]
+        struct ReconstructedTurn {
+            seq: i64,
+            order: usize,
+            role: String,
+            cwd: Option<String>,
+            existing_repo: Option<String>,
+            chunk_ids: Vec<String>,
+            blocks: BTreeMap<i64, ReconstructedBlock>,
+        }
+
+        let mut sessions_map: BTreeMap<String, HashMap<String, ReconstructedTurn>> = BTreeMap::new();
+        for (order, row) in rows.into_iter().enumerate() {
+            let turns_map = sessions_map.entry(row.session_id).or_default();
+            let entry = turns_map.entry(row.turn_uuid).or_insert_with(|| ReconstructedTurn {
+                seq: row.seq,
+                order,
+                role: row.role.clone(),
+                cwd: row.cwd.clone(),
+                existing_repo: None,
+                chunk_ids: Vec::new(),
+                blocks: BTreeMap::new(),
+            });
+            entry.seq = entry.seq.min(row.seq);
+            entry.order = entry.order.min(order);
+            if entry.cwd.is_none() && row.cwd.is_some() {
+                entry.cwd = row.cwd;
+            }
+            if !entry.chunk_ids.contains(&row.id) {
+                entry.chunk_ids.push(row.id);
+            }
+            let blk = entry.blocks.entry(row.block_idx).or_insert_with(|| ReconstructedBlock {
+                block_type: row.block_type,
+                tool_name: row.tool_name,
+                splits: BTreeMap::new(),
+            });
+            blk.splits.entry(row.split_idx).or_insert(row.text);
+        }
+
+        let sid_keys: Vec<String> = sessions_map.keys().cloned().collect();
+        let sid_refs: Vec<&str> = sid_keys.iter().map(String::as_str).collect();
+        let stubs_by_session = match dataset::attributed_turn_stubs(&ds, &sid_refs).await {
+            Ok(m) => m,
+            Err(e) => {
+                self.ds = Some(ds);
+                return Err(e);
+            }
+        };
+
+        let mut updates_owned: Vec<(String, String)> = Vec::new();
+        let mut repaired_sessions = 0u64;
+
+        for (sid, mut turns_map) in sessions_map {
+            if let Some(stubs) = stubs_by_session.get(&sid) {
+                for (stub_idx, stub) in stubs.iter().enumerate() {
+                    turns_map
+                        .entry(stub.turn_uuid.clone())
+                        .and_modify(|e| {
+                            if e.existing_repo.is_none() {
+                                e.existing_repo = Some(stub.repo.clone());
+                            }
+                        })
+                        .or_insert_with(|| {
+                            let mut blocks = BTreeMap::new();
+                            if !stub.has_non_tool_result {
+                                blocks.insert(
+                                    0,
+                                    ReconstructedBlock {
+                                        block_type: "tool_result".into(),
+                                        tool_name: None,
+                                        splits: BTreeMap::new(),
+                                    },
+                                );
+                            }
+                            ReconstructedTurn {
+                                seq: stub.seq,
+                                order: usize::MAX - stubs.len() + stub_idx,
+                                role: stub.role.clone(),
+                                cwd: None,
+                                existing_repo: Some(stub.repo.clone()),
+                                chunk_ids: Vec::new(),
+                                blocks,
+                            }
+                        });
+                }
+            }
+            let mut turns_vec: Vec<ReconstructedTurn> = turns_map.into_values().collect();
+            turns_vec.sort_by_key(|t| (t.seq, t.order));
+
+            let mut resolved_per_turn: Vec<Option<String>> = Vec::with_capacity(turns_vec.len());
+            let mut joined_blocks_per_turn: Vec<Vec<(String, String)>> = Vec::with_capacity(turns_vec.len());
+
+            for t in &turns_vec {
+                let cwd_res = match (&t.existing_repo, &t.cwd) {
+                    (Some(existing), _) => Some(existing.clone()),
+                    (None, Some(cwd)) => {
+                        let p = Path::new(cwd);
+                        if p.is_dir() {
+                            self.origin_for_live_dir(p)
+                        } else if !p.exists() {
+                            self.repo_map.resolve_deleted(cwd)
+                        } else {
+                            None
+                        }
+                    }
+                    (None, None) => None,
+                };
+                resolved_per_turn.push(cwd_res);
+
+                let joined: Vec<(String, String)> = t
+                    .blocks
+                    .values()
+                    .map(|blk| {
+                        let mut iter = blk.splits.values();
+                        let stitched = match iter.next() {
+                            None => String::new(),
+                            Some(first) => iter.fold(first.clone(), |acc, p| chunk::stitch(&acc, p)),
+                        };
+                        let unrendered =
+                            chunk::unrender(&blk.block_type, &stitched, blk.tool_name.as_deref()).to_string();
+                        (blk.block_type.clone(), unrendered)
+                    })
+                    .collect();
+                joined_blocks_per_turn.push(joined);
+            }
+
+            let has_unresolved = resolved_per_turn.iter().any(Option::is_none);
+            let has_tool_use = joined_blocks_per_turn
+                .iter()
+                .any(|bs| bs.iter().any(|(bt, _)| bt == "tool_use"));
+            if has_unresolved && has_tool_use {
+                let attr_turns: Vec<repo::AttributionTurn<'_>> = turns_vec
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, t)| repo::AttributionTurn {
+                        role: t.role.as_str(),
+                        resolved_repo: resolved_per_turn[idx].as_deref(),
+                        blocks: joined_blocks_per_turn[idx]
+                            .iter()
+                            .map(|(bt, txt)| repo::AttributionBlock {
+                                block_type: bt.as_str(),
+                                text: txt.as_str(),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let inferred = self.infer_session_tool_use_repos(&attr_turns, &[]);
+                for (idx, inf) in inferred.into_iter().enumerate() {
+                    if resolved_per_turn[idx].is_none() {
+                        resolved_per_turn[idx] = inf;
+                    }
+                }
+            }
+
+            let mut session_repaired = false;
+            for (idx, t) in turns_vec.into_iter().enumerate() {
+                if let Some(repo_id) = &resolved_per_turn[idx] {
+                    for cid in t.chunk_ids {
+                        updates_owned.push((cid, repo_id.clone()));
+                        session_repaired = true;
+                    }
+                }
+            }
+            if session_repaired {
+                repaired_sessions += 1;
+            }
+        }
+
+        let repaired_chunks = updates_owned.len() as u64;
+        if updates_owned.is_empty() {
+            self.ds = Some(ds);
+            println!("repaired repo attribution: 0 chunk(s) across 0 session(s)");
+            return Ok((0, 0));
+        }
+
+        let update_refs: Vec<(&str, &str)> = updates_owned.iter().map(|(id, r)| (id.as_str(), r.as_str())).collect();
+        match dataset::fill_repos(&ds, &update_refs).await {
+            Ok(updated) => {
+                self.ds = Some(updated);
+                println!("repaired repo attribution: {repaired_chunks} chunk(s) across {repaired_sessions} session(s)");
+                Ok((repaired_chunks, repaired_sessions))
+            }
+            Err(e) => {
+                self.ds = Some(ds);
+                Err(e)
+            }
+        }
     }
 
     /// Append `chunks` unembedded, creating the dataset on the first write.
@@ -737,7 +1228,7 @@ impl Indexer {
         if chunks.is_empty() {
             return Ok(0);
         }
-        let batch = build_batch(self.embedder.model(), chunks, None)?;
+        let batch = build_batch(self.model, chunks, None)?;
         if let Some(languages) = &mut self.languages {
             languages.add(&batch);
         }
@@ -750,8 +1241,11 @@ impl Indexer {
     }
 
     async fn pending_embeddings(&self) -> Result<PendingEmbeddings> {
+        if self.embedder.is_none() {
+            return Ok(PendingEmbeddings::default());
+        }
         match &self.ds {
-            Some(ds) => pending_embeddings(ds).await,
+            Some(ds) => pending_embeddings_filtered(ds, self.repo_filter.as_deref()).await,
             None => Ok(PendingEmbeddings::default()),
         }
     }
@@ -764,8 +1258,11 @@ impl Indexer {
         if pending.total == 0 {
             return Ok(0);
         }
+        let Some(embedder) = self.embedder.as_mut() else {
+            return Ok(0);
+        };
         let ds = self.ds.as_mut().context("embedding rows before any was written")?;
-        let embedded = embed_pending(ds, self.embedder.as_mut(), pending, keep_going).await?;
+        let embedded = embed_pending(ds, embedder.as_mut(), pending, keep_going).await?;
         self.n_embedded += embedded as u64;
         Ok(embedded)
     }
@@ -773,6 +1270,11 @@ impl Indexer {
     /// Consumes the indexer, releasing the memory lock.
     async fn finalize(mut self) -> Result<()> {
         if let Some(d) = &mut self.ds {
+            if (self.embedder.is_none() || self.repo_filter.is_some())
+                && dataset::count_rows(d, Some(dataset::UNEMBEDDED)).await? > 0
+            {
+                self.work_remaining = true;
+            }
             record_languages(d, self.languages.as_ref()).await?;
             if self.n_chunks > 0
                 || self.n_embedded > 0
@@ -898,19 +1400,20 @@ async fn fill(ds: &mut Dataset, embedder: &mut dyn Embedder, row_ids: &[u64]) ->
     Ok(())
 }
 
+#[cfg(test)]
 async fn pending_embeddings(ds: &Dataset) -> Result<PendingEmbeddings> {
+    pending_embeddings_filtered(ds, None).await
+}
+
+async fn pending_embeddings_filtered(ds: &Dataset, repo_filter: Option<&str>) -> Result<PendingEmbeddings> {
     let mut pending = PendingEmbeddings::default();
-    for batch in dataset::scan_rows_with_ids(ds, &["session_id", "block_type"], Some(dataset::UNEMBEDDED)).await? {
-        let (sessions, block_types) = (dataset::strs(&batch, "session_id"), dataset::strs(&batch, "block_type"));
-        let row_ids = dataset::row_ids(&batch)?;
-        for i in 0..batch.num_rows() {
-            let sessions_of_tier = pending.by_tier.entry(Tier::of_block(block_types.get(i))).or_default();
-            match sessions_of_tier.last_mut() {
-                Some((session, rows)) if session == sessions.get(i) => rows.push(row_ids.get(i)),
-                _ => sessions_of_tier.push((sessions.get(i).to_string(), vec![row_ids.get(i)])),
-            }
-            pending.total += 1;
+    for row in dataset::pending_embedding_rows(ds, repo_filter).await? {
+        let sessions_of_tier = pending.by_tier.entry(Tier::of_block(&row.block_type)).or_default();
+        match sessions_of_tier.last_mut() {
+            Some((session, rows)) if *session == row.session_id => rows.push(row.row_id),
+            _ => sessions_of_tier.push((row.session_id, vec![row.row_id])),
         }
+        pending.total += 1;
     }
     Ok(pending)
 }
@@ -929,7 +1432,11 @@ pub async fn run_index_roots(
         .iter()
         .map(|path| source::open(path, max_sessions))
         .collect::<Result<Vec<_>>>()?;
-    index_sources(sources, no_thinking, yes).await
+    let opts = IndexOptions {
+        no_thinking,
+        ..Default::default()
+    };
+    index_sources(sources, opts, yes).await
 }
 
 /// The wall-clock budget a budgeted run gives itself: it stops at the first unit-batch or
@@ -967,14 +1474,18 @@ pub async fn run_index_budgeted(
         .map(|path| source::open(path, max_sessions))
         .collect::<Result<Vec<_>>>()?;
     let finish = if yes { Finish::All } else { Finish::Ask };
-    run_budgeted(sources, no_thinking, finish).await
+    let opts = IndexOptions {
+        no_thinking,
+        ..Default::default()
+    };
+    run_budgeted(sources, opts, finish).await
 }
 
 /// Index a spool for initial setup, stopping at the budget boundary without a finish prompt.
 /// Written rows stay searchable; later runs fill any embeddings left pending.
 pub async fn run_index_seed(spool: &Path) -> Result<()> {
     let sources = vec![source::open(spool, None)?];
-    run_budgeted(sources, false, Finish::Stop).await
+    run_budgeted(sources, IndexOptions::default(), Finish::Stop).await
 }
 
 /// Whether a run past its budget goes on: only if the caller said so, or a human agrees.
@@ -986,14 +1497,16 @@ fn go_on(finish: Finish, interactive: bool, remaining: Duration) -> bool {
     }
 }
 
-/// Drive `sources` rows first — every owed unit's rows, then the pending embeddings tier by tier —
-/// checking the budget after each unit batch and each fill; `finish` says what to do when it
-/// expires with work left. The owed units come from state alone (no reading) and the pending rows
-/// from the memory, so the plan reflects what this run actually owes.
-async fn run_budgeted(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: bool, finish: Finish) -> Result<()> {
-    let mut idx = Indexer::open(sources, no_thinking).await?;
+/// Drive `sources` rows first — every owed unit's rows, then optional repo repair, then pending
+/// embeddings tier by tier — checking the budget after each unit batch and each fill; `finish`
+/// says what to do when it expires with work left.
+async fn run_budgeted(sources: Vec<Box<dyn source::TraceSource>>, opts: IndexOptions, finish: Finish) -> Result<()> {
+    let mut idx = Indexer::open(sources, opts).await?;
     let interactive = idx.interactive;
     let owed = idx.pending();
+    if owed.is_empty() && idx.repair_repos {
+        idx.repair_unattributed_repos().await?;
+    }
     let mut pending = idx.pending_embeddings().await?;
     if owed.is_empty() && pending.total == 0 {
         return idx.finalize().await;
@@ -1014,6 +1527,9 @@ async fn run_budgeted(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: b
     while done < owed.len() {
         done += idx.write_units(&owed[done..], done, owed.len()).await?;
         if done == owed.len() {
+            if idx.repair_repos {
+                idx.repair_unattributed_repos().await?;
+            }
             pending = idx.pending_embeddings().await?;
         }
         if capped && start.elapsed() >= budget && (done < owed.len() || pending.total > 0) {
@@ -1056,13 +1572,11 @@ async fn run_budgeted(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: b
     idx.finalize().await
 }
 
-/// Index a set of already-opened sources fully — every unit's rows, then every pending embedding —
-/// sharing one embedder, `state.json`, and dataset handle across them (state keyed by absolute
-/// path / `hf://…` shard, so incremental works cross-source). On a first interactive index it
-/// estimates the embedding run after the first fill and asks before the long haul.
-async fn index_sources(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: bool, yes: bool) -> Result<()> {
+/// Index a set of already-opened sources fully — every unit's rows, optional repo repair, then
+/// every pending embedding — sharing one embedder, `state.json`, and dataset handle across them.
+async fn index_sources(sources: Vec<Box<dyn source::TraceSource>>, opts: IndexOptions, yes: bool) -> Result<()> {
     let interactive = std::io::stdin().is_terminal();
-    let mut indexer = Indexer::open(sources, no_thinking).await?;
+    let mut indexer = Indexer::open(sources, opts).await?;
     let total = indexer.unit_count();
 
     // Per-source tally of what this run owes.
@@ -1085,6 +1599,10 @@ async fn index_sources(sources: Vec<Box<dyn source::TraceSource>>, no_thinking: 
     let mut done = 0;
     while done < total {
         done += indexer.write_units(&all[done..], done, total).await?;
+    }
+
+    if indexer.repair_repos {
+        indexer.repair_unattributed_repos().await?;
     }
 
     let pending = indexer.pending_embeddings().await?;
@@ -1215,7 +1733,11 @@ pub struct RowsWritten {
 /// Index `path` as [`run_index`] does, but leave every embedding pending: the part of a run the
 /// embedder has no share in.
 pub async fn write_rows(path: &Path, max_sessions: Option<usize>) -> Result<RowsWritten> {
-    let mut indexer = Indexer::open(vec![source::open(path, max_sessions)?], false).await?;
+    let opts = IndexOptions {
+        no_embed: true,
+        ..Default::default()
+    };
+    let mut indexer = Indexer::open(vec![source::open(path, max_sessions)?], opts).await?;
     let total = indexer.unit_count();
     let all: Vec<usize> = (0..total).collect();
     let t0 = Instant::now();

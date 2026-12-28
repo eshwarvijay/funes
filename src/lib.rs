@@ -38,6 +38,7 @@ pub mod home;
 pub mod hub;
 pub mod inference;
 pub mod memory;
+pub mod repo_map;
 pub mod scan;
 pub mod traces;
 pub mod ui;
