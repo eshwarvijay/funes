@@ -1387,6 +1387,7 @@ pub(crate) struct AttributedTurnStub {
     pub seq: i64,
     pub role: String,
     pub has_non_tool_result: bool,
+    pub cwd: Option<String>,
     pub repo: String,
 }
 
@@ -1399,32 +1400,31 @@ pub(crate) async fn attributed_turn_stubs(
     if session_ids.is_empty() || !has_column(ds, "repo") {
         return Ok(HashMap::new());
     }
+    let mut cols = vec!["session_id", "turn_uuid", "seq", "role", "block_type", "repo"];
+    if has_column(ds, "cwd") {
+        cols.push("cwd");
+    }
     let mut by_turn: BTreeMap<(String, String), AttributedTurnStub> = BTreeMap::new();
     for chunk_sids in session_ids.chunks(100) {
         let pred = format!(
             "{} AND repo IS NOT NULL AND repo != ''",
             in_list("session_id", chunk_sids.iter().copied())
         );
-        for batch in scan_rows(
-            ds,
-            &["session_id", "turn_uuid", "seq", "role", "block_type", "repo"],
-            Some(&pred),
-            None,
-        )
-        .await?
-        {
-            let (sessions, turns, roles, block_types, repos) = (
+        for batch in scan_rows(ds, &cols, Some(&pred), None).await? {
+            let (sessions, turns, roles, block_types, repos, cwds) = (
                 strs(&batch, "session_id"),
                 strs(&batch, "turn_uuid"),
                 strs(&batch, "role"),
                 strs(&batch, "block_type"),
                 strs(&batch, "repo"),
+                strs(&batch, "cwd"),
             );
             let seqs = ints(&batch, "seq");
             for i in 0..batch.num_rows() {
                 let sid = sessions.get(i).to_string();
                 let tid = turns.get(i).to_string();
                 let non_tr = block_types.get(i) != "tool_result";
+                let row_cwd = cwds.opt(i).map(str::to_string);
                 let stub = by_turn
                     .entry((sid.clone(), tid.clone()))
                     .or_insert_with(|| AttributedTurnStub {
@@ -1433,10 +1433,14 @@ pub(crate) async fn attributed_turn_stubs(
                         seq: seqs.get(i),
                         role: roles.get(i).to_string(),
                         has_non_tool_result: non_tr,
+                        cwd: row_cwd.clone(),
                         repo: repos.get(i).to_string(),
                     });
                 stub.seq = stub.seq.min(seqs.get(i));
                 stub.has_non_tool_result |= non_tr;
+                if stub.cwd.is_none() && row_cwd.is_some() {
+                    stub.cwd = row_cwd;
+                }
             }
         }
     }

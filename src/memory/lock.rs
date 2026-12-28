@@ -50,6 +50,63 @@ pub(crate) fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
     }
 }
 
+/// Take an exclusive advisory lock on `path` without following symlinks or blocking on FIFOs.
+/// Refuses symlinks and non-regular files (FIFOs, sockets, directories, devices).
+pub(crate) fn try_lock_regular_file_no_follow(path: &Path) -> Result<Option<FileLock>> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    let f = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        match File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                anyhow::bail!("refusing symlink lock file {}", path.display());
+            }
+            Err(e) => return Err(e).with_context(|| format!("opening the lock at {}", path.display())),
+        }
+    };
+    #[cfg(not(unix))]
+    let f = {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!("refusing symlink lock file {}", path.display());
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                anyhow::bail!("refusing non-regular lock file {}", path.display());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        }
+        File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .with_context(|| format!("opening the lock at {}", path.display()))?
+    };
+
+    let meta = f
+        .metadata()
+        .with_context(|| format!("stat lock file {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("refusing non-regular lock file {}", path.display());
+    }
+    match f.try_lock() {
+        Ok(()) => Ok(Some(FileLock(f))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
+    }
+}
+
 /// The lock of the memory at `memory_dir`: inside it, but outside its Lance dataset, so version
 /// cleanup never reaps it.
 fn lockfile_path(memory_dir: &Path) -> PathBuf {

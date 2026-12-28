@@ -90,7 +90,7 @@ pub fn logical_top_level(probed_path: &Path, canonical_top: &Path) -> Option<Pat
     if !probed_path.is_absolute() {
         return None;
     }
-    let canonical_probed = std::fs::canonicalize(probed_path).ok()?;
+    let canonical_probed = repo::canonicalize_local(probed_path).ok()?;
     let rel = canonical_probed.strip_prefix(canonical_top).ok()?;
     let depth = rel.components().filter(|c| matches!(c, Component::Normal(_))).count();
     let mut logical = PathBuf::new();
@@ -106,7 +106,7 @@ pub fn logical_top_level(probed_path: &Path, canonical_top: &Path) -> Option<Pat
     if !repo::is_clean_local_abs_path(logical_str) {
         return None;
     }
-    (std::fs::canonicalize(&logical).ok().as_deref() == Some(canonical_top)).then_some(logical)
+    (repo::canonicalize_local(&logical).ok().as_deref() == Some(canonical_top)).then_some(logical)
 }
 
 impl RepoMap {
@@ -259,7 +259,7 @@ pub fn verified_live_checkout(checkout_dir: &Path) -> Result<(String, PathBuf, V
     let top = repo::top_level_of_cwd(cwd_str)
         .ok_or_else(|| anyhow!("{} is not inside a git working tree", checkout_dir.display()))?;
     let canonical_top =
-        std::fs::canonicalize(&top).with_context(|| format!("canonicalizing git root {}", top.display()))?;
+        repo::canonicalize_local(&top).with_context(|| format!("canonicalizing git root {}", top.display()))?;
     let canonical_str = canonical_top
         .to_str()
         .ok_or_else(|| anyhow!("git root is not valid UTF-8: {}", canonical_top.display()))?;
@@ -288,14 +288,20 @@ fn acquire_map_lock(lock_path: &Path) -> Result<FileLock> {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         config::set_private_dir_perms(parent);
     }
-    if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
-        if meta.file_type().is_symlink() {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
             bail!("refusing symlink lock file {}", lock_path.display());
         }
+        Ok(meta) if !meta.file_type().is_file() => {
+            bail!("refusing non-regular lock file {}", lock_path.display());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow!(e).context(format!("inspecting {}", lock_path.display()))),
     }
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
-        if let Some(guard) = lock::try_lock_file(lock_path)? {
+        if let Some(guard) = lock::try_lock_regular_file_no_follow(lock_path)? {
             config::set_private_file_perms(lock_path);
             return Ok(guard);
         }
@@ -572,6 +578,19 @@ mod tests {
             let write_err =
                 RepoMap::record_paths_at(&map_path, &lock_path, &[tmp.path().join("ok2")], "acme/ok").unwrap_err();
             assert!(format!("{write_err:#}").contains("symlink"), "{write_err:#}");
+
+            // Symlink or FIFO at `repo-map.lock` is refused immediately without hanging!
+            std::fs::remove_file(&map_path).unwrap();
+            std::fs::remove_file(&lock_path).unwrap();
+            std::os::unix::fs::symlink(&real, &lock_path).unwrap();
+            assert!(RepoMap::record_paths_at(&map_path, &lock_path, &[tmp.path().join("ok3")], "acme/ok").is_err());
+            std::fs::remove_file(&lock_path).unwrap();
+
+            let c_fifo = std::ffi::CString::new(lock_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let fifo_err =
+                RepoMap::record_paths_at(&map_path, &lock_path, &[tmp.path().join("ok3")], "acme/ok").unwrap_err();
+            assert!(format!("{fifo_err:#}").contains("non-regular"), "{fifo_err:#}");
         }
     }
 }

@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-/// Maximum unique directories probed per session during `tool_use` path attribution.
+/// Maximum unique live directories probed per session during `tool_use` path attribution.
 pub const MAX_TOOL_DIR_PROBES: usize = 32;
 
 /// Validate a strict `owner/name` repository identifier for config keys and push filters.
@@ -38,13 +38,36 @@ pub fn matches_repo(stored: &str, target: &str) -> bool {
     !target.is_empty() && stored.split_whitespace().any(|r| r.eq_ignore_ascii_case(target))
 }
 
-/// Whether `s` is a clean local absolute path: starts at the filesystem root (not `-`, relative,
-/// or a `//` / `\\` UNC network share), contains no control characters or `.` / `..` traversal
-/// segments, and names at least one normal path component below root.
+/// Strip Windows's `\\?\<Drive>:\…` verbatim disk prefix so canonicalized paths match normal
+/// drive-letter paths recorded in transcripts and `git rev-parse --show-toplevel`, while leaving
+/// `\\?\UNC\…`, `\\.\…`, and volume GUID paths untouched (so UNC/device checks reject them).
+fn strip_windows_verbatim_disk(resolved: PathBuf) -> PathBuf {
+    match resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest)
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.as_bytes().get(1) == Some(&b':')
+                && matches!(rest.as_bytes().get(2), Some(b'\\' | b'/')) =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => resolved,
+    }
+}
+
+/// Canonicalize a local filesystem path, stripping Windows's `\\?\<Drive>:\` verbatim disk prefix
+/// (`Prefix::VerbatimDisk` -> `C:\…`) while never stripping `\\?\UNC\…`.
+pub fn canonicalize_local(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim_disk)
+}
+
+/// Whether `s` is a clean local absolute path: starts at a local filesystem root (not `-`,
+/// relative, or a `//`, `/\`, or `\\` UNC/device share), contains no control characters or
+/// `.` / `..` traversal segments, and names at least one normal path component below root.
 pub fn is_clean_local_abs_path(s: &str) -> bool {
     if s.is_empty()
         || s.starts_with('-')
         || s.starts_with("//")
+        || s.starts_with("/\\")
         || s.starts_with('\\')
         || s.chars().any(|c| c.is_control())
     {
@@ -60,7 +83,7 @@ pub fn is_clean_local_abs_path(s: &str) -> bool {
             Component::RootDir => {}
             #[cfg(windows)]
             Component::Prefix(prefix) => {
-                if prefix.kind().is_unc() {
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
                     return false;
                 }
             }
@@ -168,18 +191,32 @@ pub(crate) fn identity(url: &str) -> Option<String> {
     Some(candidate)
 }
 
-/// Build a hardened `git -C <cwd>` command: rejects relative, leading-`-`, UNC, or control-char
-/// paths, disables `core.fsmonitor` and repository hooks (`core.hooksPath=/dev/null`), and clears
-/// ambient hook-inherited `GIT_*` environment variables.
+/// Build a hardened `git -C <cwd>` command: rejects relative, leading-`-`, UNC/device, or
+/// control-char paths, disables `core.fsmonitor` and repository hooks (`core.hooksPath=/dev/null`),
+/// and clears ambient hook-inherited `GIT_*` environment variables.
 fn git_cmd(cwd: &str) -> Option<Command> {
     if cwd.is_empty()
         || cwd.starts_with('-')
         || cwd.starts_with("//")
+        || cwd.starts_with("/\\")
         || cwd.starts_with('\\')
         || cwd.chars().any(|c| c.is_control())
-        || !Path::new(cwd).is_absolute()
     {
         return None;
+    }
+    let path = Path::new(cwd);
+    if !path.is_absolute() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let valid_disk_prefix = matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        );
+        if !valid_disk_prefix {
+            return None;
+        }
     }
     let mut cmd = Command::new("git");
     cmd.args([
@@ -324,6 +361,40 @@ fn parse_worktree_porcelain_z(stdout: &[u8]) -> Vec<PathBuf> {
     out
 }
 
+/// Outcome of probing a local directory or deleted path during `tool_use` repository attribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Unambiguously resolved `owner/name` repository.
+    Repo(String),
+    /// Live git working tree (`top_level_of_cwd.is_some()`) with no unambiguous `origin` remote,
+    /// OR a deleted path whose parent directory is also missing and not matched in `RepoMap`.
+    UnattributableRepo,
+    /// Live non-git path (e.g. `/tmp/build.log`) or a missing file inside a live non-git directory.
+    NonRepo,
+    /// `MAX_TOOL_DIR_PROBES` (32) reached on an uncached live directory.
+    CapExceeded,
+}
+
+/// Probe a live local directory `dir` for `tool_use` attribution, distinguishing an unambiguous
+/// `origin` git repo (`ProbeOutcome::Repo`), a remote-less/ambiguous git checkout
+/// (`ProbeOutcome::UnattributableRepo`), and a plain non-git directory (`ProbeOutcome::NonRepo`).
+pub fn probe_live_directory(dir: &Path) -> ProbeOutcome {
+    let Some(dir_str) = dir.to_str() else {
+        return ProbeOutcome::NonRepo;
+    };
+    if let Some(origin) = origin_of_cwd(dir_str) {
+        if validate_repo(&origin).is_ok() {
+            return ProbeOutcome::Repo(origin);
+        }
+        return ProbeOutcome::UnattributableRepo;
+    }
+    if top_level_of_cwd(dir_str).is_some() {
+        ProbeOutcome::UnattributableRepo
+    } else {
+        ProbeOutcome::NonRepo
+    }
+}
+
 /// Minimal block view for `tool_use` repository attribution.
 #[derive(Debug, Clone, Copy)]
 pub struct AttributionBlock<'a> {
@@ -337,6 +408,9 @@ pub struct AttributionTurn<'a> {
     pub role: &'a str,
     /// Authoritative `owner/name` already resolved from `turn.cwd` (or stored `repo`), if any.
     pub resolved_repo: Option<&'a str>,
+    /// Set when a turn's checkout or stored multi-remote `repo` was a git checkout whose single
+    /// authoritative `origin` could not be disambiguated — taints its turn-group and session.
+    pub tainted: bool,
     pub blocks: Vec<AttributionBlock<'a>>,
 }
 
@@ -344,7 +418,7 @@ pub struct AttributionTurn<'a> {
 /// - Direct path fields: `Path`, `path`, `TargetFile`, `file_path`, `DirectoryPath`, `SearchPath`, `cwd`
 /// - Anchored `git -C <abs_path>` global options inside `CommandLine` / `command`.
 ///
-/// Rejects relative paths, leading `-`, `//` or `\\` UNC/network shares, control chars, and `.`/`..`.
+/// Rejects relative paths, leading `-`, `//` / `/\` / `\\` UNC/device shares, control chars, and `.`/`..`.
 pub fn extract_tool_use_paths(block_text: &str) -> Vec<String> {
     let trimmed = block_text.trim();
     let payload = match trimmed.strip_prefix("[tool_use ") {
@@ -576,41 +650,27 @@ fn starts_user_group(turn: &AttributionTurn<'_>) -> bool {
     turn.role == "user" && (turn.blocks.is_empty() || turn.blocks.iter().any(|b| b.block_type != "tool_result"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum ProbeKey {
-    LiveDir(PathBuf),
-    DeletedPath(PathBuf),
-}
-
 /// Infer authoritative `owner/name` repository attributions for unresolved turns in a single
 /// session from `tool_use` filesystem paths, enforcing strict cross-repo isolation:
 ///
-/// - Caps unique directory probes at [`MAX_TOOL_DIR_PROBES`] (32) per session.
-/// - If no `tool_use` path resolves to a repository, attributes nothing (returns all `None`).
-/// - If across the entire session (combining any already-resolved turn repos + `tool_use` repos)
-///   all resolved paths map to **exactly 1** distinct repo `R`, every unresolved turn gets `Some(R)`.
-/// - If the session touches **>1** distinct repos, each user turn-group is evaluated independently:
-///   groups resolving to **exactly 1** repo `R_i` attribute their unresolved turns to `Some(R_i)`;
-///   groups resolving to `0` or `>1` repos fail closed (`None` -> `""`, local-only).
+/// - Caps unique live directory probes at [`MAX_TOOL_DIR_PROBES`] (32) per session; zero-cost
+///   in-memory `RepoMap` lookups on deleted paths do not consume live probe budget.
+/// - Does not spend probe budget on turns whose `resolved_repo` is already `Some`.
+/// - Marks a turn-group and session tainted whenever any path hits `UnattributableRepo` (live git
+///   checkout lacking unambiguous `origin`, or deleted path with missing parent not in `RepoMap`)
+///   or `CapExceeded`. Tainted groups always fail closed (`None`).
+/// - In single-repo untainted sessions, inherits the sole repo only for groups that resolved to
+///   that repo or had zero extracted `tool_use` paths (groups that only touched external `NonRepo`
+///   paths fail closed).
+/// - In multi-repo or tainted sessions, attributes only untainted turn-groups resolving to
+///   **exactly 1** repo; all other groups fail closed (`None` -> `""`, local-only).
 pub fn infer_turn_repos_from_tool_use(
     turns: &[AttributionTurn<'_>],
-    resolve_live_dir: impl FnMut(&Path) -> Option<String>,
-    resolve_deleted_path: impl FnMut(&Path) -> Option<String>,
-) -> Vec<Option<String>> {
-    infer_turn_repos_from_tool_use_with_prior(turns, &[], resolve_live_dir, resolve_deleted_path)
-}
-
-/// Like [`infer_turn_repos_from_tool_use`], also seeding `prior_session_repos` (already-stored
-/// repository tokens from other turns of the same session) into the session-wide distinct repo set
-/// so multi-repo sessions stay isolated during partial repair.
-pub fn infer_turn_repos_from_tool_use_with_prior(
-    turns: &[AttributionTurn<'_>],
-    prior_session_repos: &[String],
-    mut resolve_live_dir: impl FnMut(&Path) -> Option<String>,
+    mut resolve_live_dir: impl FnMut(&Path) -> ProbeOutcome,
     mut resolve_deleted_path: impl FnMut(&Path) -> Option<String>,
 ) -> Vec<Option<String>> {
     let mut result = vec![None; turns.len()];
-    if turns.is_empty() || turns.iter().all(|t| t.resolved_repo.is_some()) {
+    if turns.is_empty() || turns.iter().all(|t| t.resolved_repo.is_some() || t.tainted) {
         return result;
     }
 
@@ -634,18 +694,12 @@ pub fn infer_turn_repos_from_tool_use_with_prior(
 
     // Distinct repos keyed by lowercase `owner/name` -> canonical validated string.
     let mut session_repos: BTreeMap<String, String> = BTreeMap::new();
-    for prior in prior_session_repos {
-        for token in prior.split_whitespace() {
-            if let Ok(valid) = validate_repo(token) {
-                session_repos
-                    .entry(valid.to_ascii_lowercase())
-                    .or_insert_with(|| valid.to_string());
-            }
-        }
-    }
     let mut group_repos: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); num_groups];
+    let mut session_tainted = false;
+    let mut group_tainted = vec![false; num_groups];
+    let mut group_touched_nonrepo = vec![false; num_groups];
     let mut any_tool_use_resolved = false;
-    let mut probed: HashMap<ProbeKey, Option<String>> = HashMap::new();
+    let mut live_probed: HashMap<PathBuf, ProbeOutcome> = HashMap::new();
 
     let record_repo = |repo: &str,
                        grp: usize,
@@ -662,9 +716,15 @@ pub fn infer_turn_repos_from_tool_use_with_prior(
 
     for (idx, turn) in turns.iter().enumerate() {
         let grp = group_of_turn[idx];
+        if turn.tainted {
+            group_tainted[grp] = true;
+            session_tainted = true;
+            continue;
+        }
         if let Some(existing) = turn.resolved_repo {
             if !existing.trim().is_empty() {
                 record_repo(existing, grp, &mut session_repos, &mut group_repos);
+                continue;
             }
         }
         for block in &turn.blocks {
@@ -673,11 +733,22 @@ pub fn infer_turn_repos_from_tool_use_with_prior(
             }
             for raw_path in extract_tool_use_paths(block.text) {
                 let p = Path::new(&raw_path);
-                let resolved = probe_extracted_path(p, &mut probed, &mut resolve_live_dir, &mut resolve_deleted_path);
-                if let Some(repo) = resolved {
-                    if validate_repo(&repo).is_ok() {
-                        any_tool_use_resolved = true;
-                        record_repo(&repo, grp, &mut session_repos, &mut group_repos);
+                match probe_extracted_path(p, &mut live_probed, &mut resolve_live_dir, &mut resolve_deleted_path) {
+                    ProbeOutcome::Repo(repo) => {
+                        if validate_repo(&repo).is_ok() {
+                            any_tool_use_resolved = true;
+                            record_repo(&repo, grp, &mut session_repos, &mut group_repos);
+                        } else {
+                            group_tainted[grp] = true;
+                            session_tainted = true;
+                        }
+                    }
+                    ProbeOutcome::UnattributableRepo | ProbeOutcome::CapExceeded => {
+                        group_tainted[grp] = true;
+                        session_tainted = true;
+                    }
+                    ProbeOutcome::NonRepo => {
+                        group_touched_nonrepo[grp] = true;
                     }
                 }
             }
@@ -688,22 +759,24 @@ pub fn infer_turn_repos_from_tool_use_with_prior(
         return result;
     }
 
-    if session_repos.len() == 1 {
+    if session_repos.len() == 1 && !session_tainted {
         let sole_repo = session_repos.values().next().expect("len == 1").clone();
         for (idx, turn) in turns.iter().enumerate() {
-            if turn.resolved_repo.is_none_or(|r| r.trim().is_empty()) {
-                result[idx] = Some(sole_repo.clone());
+            if !turn.tainted && turn.resolved_repo.is_none_or(|r| r.trim().is_empty()) {
+                let grp = group_of_turn[idx];
+                if !group_tainted[grp] && (!group_repos[grp].is_empty() || !group_touched_nonrepo[grp]) {
+                    result[idx] = Some(sole_repo.clone());
+                }
             }
         }
-    } else if session_repos.len() > 1 {
+    } else if session_repos.len() > 1 || session_tainted {
         for (idx, turn) in turns.iter().enumerate() {
-            if turn.resolved_repo.is_none_or(|r| r.trim().is_empty()) {
+            if !turn.tainted && turn.resolved_repo.is_none_or(|r| r.trim().is_empty()) {
                 let grp = group_of_turn[idx];
-                if group_repos[grp].len() == 1 {
+                if !group_tainted[grp] && group_repos[grp].len() == 1 {
                     let grp_repo = group_repos[grp].values().next().expect("len == 1").clone();
                     result[idx] = Some(grp_repo);
                 }
-                // 0 or >1 repos in this turn-group -> fail closed (`None` -> `""`).
             }
         }
     }
@@ -711,67 +784,58 @@ pub fn infer_turn_repos_from_tool_use_with_prior(
     result
 }
 
-fn probe_extracted_path(
-    p: &Path,
-    probed: &mut HashMap<ProbeKey, Option<String>>,
-    resolve_live_dir: &mut impl FnMut(&Path) -> Option<String>,
-    resolve_deleted_path: &mut impl FnMut(&Path) -> Option<String>,
-) -> Option<String> {
-    if p.exists() {
-        let dir = if p.is_dir() { p } else { p.parent()? };
-        let key = ProbeKey::LiveDir(dir.to_path_buf());
-        if let Some(cached) = probed.get(&key) {
-            return cached.clone();
-        }
-        if probed.len() >= MAX_TOOL_DIR_PROBES {
-            return None;
-        }
-        let res = resolve_live_dir(dir);
-        probed.insert(key, res.clone());
-        return res;
-    }
-
-    let parent = p.parent()?;
-    if parent.is_dir() {
-        // Parent exists on disk: either `p` was a deleted file inside a live git checkout, or `p`
-        // itself was the root of a deleted worktree inside a non-git parent directory.
-        let parent_key = ProbeKey::LiveDir(parent.to_path_buf());
-        let live_res = if let Some(cached) = probed.get(&parent_key) {
-            cached.clone()
-        } else if probed.len() < MAX_TOOL_DIR_PROBES {
-            let r = resolve_live_dir(parent);
-            probed.insert(parent_key, r.clone());
-            r
-        } else {
-            None
-        };
-        if live_res.is_some() {
-            return live_res;
-        }
-
-        let del_key = ProbeKey::DeletedPath(p.to_path_buf());
-        if let Some(cached) = probed.get(&del_key) {
-            return cached.clone();
-        }
-        if probed.len() >= MAX_TOOL_DIR_PROBES {
-            return None;
-        }
-        let res = resolve_deleted_path(p);
-        probed.insert(del_key, res.clone());
-        return res;
-    }
-
-    // `parent` itself is deleted, so multiple sibling files collapse onto one deleted directory probe.
-    let del_dir_key = ProbeKey::DeletedPath(parent.to_path_buf());
-    if let Some(cached) = probed.get(&del_dir_key) {
+fn probe_cached_live_dir(
+    dir: &Path,
+    live_probed: &mut HashMap<PathBuf, ProbeOutcome>,
+    resolve_live_dir: &mut impl FnMut(&Path) -> ProbeOutcome,
+) -> ProbeOutcome {
+    if let Some(cached) = live_probed.get(dir) {
         return cached.clone();
     }
-    if probed.len() >= MAX_TOOL_DIR_PROBES {
-        return None;
+    if live_probed.len() >= MAX_TOOL_DIR_PROBES {
+        return ProbeOutcome::CapExceeded;
     }
-    let res = resolve_deleted_path(parent);
-    probed.insert(del_dir_key, res.clone());
-    res
+    let out = resolve_live_dir(dir);
+    live_probed.insert(dir.to_path_buf(), out.clone());
+    out
+}
+
+fn probe_extracted_path(
+    p: &Path,
+    live_probed: &mut HashMap<PathBuf, ProbeOutcome>,
+    resolve_live_dir: &mut impl FnMut(&Path) -> ProbeOutcome,
+    resolve_deleted_path: &mut impl FnMut(&Path) -> Option<String>,
+) -> ProbeOutcome {
+    if p.exists() {
+        let Some(dir) = (if p.is_dir() { Some(p) } else { p.parent() }) else {
+            return ProbeOutcome::NonRepo;
+        };
+        return probe_cached_live_dir(dir, live_probed, resolve_live_dir);
+    }
+
+    let Some(parent) = p.parent() else {
+        return ProbeOutcome::NonRepo;
+    };
+    if parent.is_dir() {
+        // Parent exists on disk: check whether `parent` itself is inside a live git repository
+        // before consulting `RepoMap` for `p` (e.g. `p` was a removed worktree root under `/tmp`).
+        match probe_cached_live_dir(parent, live_probed, resolve_live_dir) {
+            ProbeOutcome::Repo(r) => ProbeOutcome::Repo(r),
+            ProbeOutcome::UnattributableRepo => ProbeOutcome::UnattributableRepo,
+            ProbeOutcome::CapExceeded => ProbeOutcome::CapExceeded,
+            ProbeOutcome::NonRepo => match resolve_deleted_path(p) {
+                Some(r) => ProbeOutcome::Repo(r),
+                None => ProbeOutcome::NonRepo,
+            },
+        }
+    } else {
+        // `parent` is also missing on disk (e.g. `/tmp/batch-9/wt-a` after `/tmp/batch-9` was
+        // removed, or a file inside a removed worktree): always pass `p` itself to `RepoMap`!
+        match resolve_deleted_path(p) {
+            Some(r) => ProbeOutcome::Repo(r),
+            None => ProbeOutcome::UnattributableRepo,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -839,7 +903,29 @@ mod tests {
     }
 
     #[test]
-    fn git_cmd_rejects_relative_dash_unc_and_control_paths() {
+    fn windows_verbatim_disk_stripping_and_unc_device_rejection() {
+        assert_eq!(
+            strip_windows_verbatim_disk(PathBuf::from(r"\\?\C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_disk(PathBuf::from(r"\\?\d:\wt\app-1")),
+            PathBuf::from(r"d:\wt\app-1")
+        );
+        // Never strip `\\?\UNC\…`, `\\.\…`, volume GUIDs, or drive-relative `\\?\C:rel`!
+        for keep in [
+            r"\\?\UNC\attacker.example\share\repo",
+            r"\\.\pipe\funes",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\repo",
+            r"\\?\C:relative",
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_disk(PathBuf::from(keep)),
+                PathBuf::from(keep),
+                "must not strip {keep:?}"
+            );
+        }
+
         for bad in [
             "",
             ".",
@@ -847,10 +933,18 @@ mod tests {
             "-oProxyCommand=evil",
             "--upload-pack=evil",
             "//attacker.example/share/repo",
-            "\\\\attacker.example\\share\\repo",
+            r"/\attacker.example\share\repo",
+            r"/\.\pipe\foo",
+            r"\\attacker.example\share\repo",
+            r"\\?\UNC\attacker.example\share\repo",
+            r"\\.\pipe\foo",
             "/tmp/bad\npath",
             "/tmp/bad\0path",
         ] {
+            assert!(
+                !is_clean_local_abs_path(bad),
+                "is_clean_local_abs_path must reject {bad:?}"
+            );
             assert!(git_cmd(bad).is_none(), "git_cmd must reject {bad:?}");
         }
         assert!(git_cmd("/tmp/clean-repo").is_some());
@@ -907,15 +1001,20 @@ mod tests {
                 .unwrap();
         };
         git(&["init", "-q"]);
+        // Remote-less git checkout is classified as UnattributableRepo by probe_live_directory.
+        assert_eq!(probe_live_directory(dir.path()), ProbeOutcome::UnattributableRepo);
+
         git(&["remote", "add", "upstream", "https://github.com/huggingface/funes.git"]);
         // Single remote without `origin` resolves cleanly.
         assert_eq!(
             origin_of_cwd(dir.path().to_str().unwrap()).as_deref(),
             Some("huggingface/funes")
         );
-        // Two non-origin remotes are ambiguous -> None (fail closed).
+        // Two non-origin remotes are ambiguous -> None / UnattributableRepo (fail closed).
         git(&["remote", "add", "mirror", "https://github.com/acme/funes.git"]);
         assert_eq!(origin_of_cwd(dir.path().to_str().unwrap()), None);
+        assert_eq!(probe_live_directory(dir.path()), ProbeOutcome::UnattributableRepo);
+
         // Adding `origin` resolves unambiguously to `origin`, never `upstream`.
         git(&["remote", "add", "origin", "git@github.com:zdev/funes.git"]);
         assert_eq!(
@@ -926,8 +1025,8 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let top = top_level_of_cwd(sub.to_str().unwrap()).unwrap();
         assert_eq!(
-            std::fs::canonicalize(top).unwrap(),
-            std::fs::canonicalize(dir.path()).unwrap()
+            canonicalize_local(&top).unwrap(),
+            canonicalize_local(dir.path()).unwrap()
         );
     }
 
@@ -963,10 +1062,10 @@ mod tests {
 
         let wts: Vec<PathBuf> = worktrees_of_cwd(primary.to_str().unwrap())
             .into_iter()
-            .map(|p| std::fs::canonicalize(p).unwrap())
+            .map(|p| canonicalize_local(&p).unwrap())
             .collect();
-        assert!(wts.contains(&std::fs::canonicalize(&primary).unwrap()), "{wts:?}");
-        assert!(wts.contains(&std::fs::canonicalize(&linked).unwrap()), "{wts:?}");
+        assert!(wts.contains(&canonicalize_local(&primary).unwrap()), "{wts:?}");
+        assert!(wts.contains(&canonicalize_local(&linked).unwrap()), "{wts:?}");
     }
 
     #[test]
@@ -974,6 +1073,7 @@ mod tests {
         let json = serde_json::json!({
             "Path": "/work/repo-a/src/lib.rs",
             "TargetFile": "//evil.example/share/a.rs",
+            "file_path": r"/\evil.example\share\b.rs",
             "DirectoryPath": "relative/dir",
             "SearchPath": "/work/repo-a/../escaped",
             "CommandLine": "echo 'git -C /work/ignored status' && PATH=/bin git -c core.hooksPath=/dev/null -C '/work/repo b' commit -m 'from git -C /work/msg-ignored'",
@@ -987,35 +1087,44 @@ mod tests {
     }
 
     #[test]
-    fn infer_turn_repos_isolates_multi_repo_sessions_and_caps_probes() {
+    fn infer_turn_repos_isolates_multi_repo_tainted_and_capped_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let dir_a = tmp.path().join("repo-a");
         let dir_b = tmp.path().join("repo-b");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_remoteless = tmp.path().join("repo-local-only");
+        let dir_scratch = tmp.path().join("scratch");
+        for d in [&dir_a, &dir_b, &dir_remoteless, &dir_scratch] {
+            std::fs::create_dir_all(d).unwrap();
+        }
         let file_a = dir_a.join("a.rs");
         let file_b = dir_b.join("b.rs");
-        std::fs::write(&file_a, "fn a() {}").unwrap();
-        std::fs::write(&file_b, "fn b() {}").unwrap();
+        let file_local = dir_remoteless.join("secret.rs");
+        let file_scratch = dir_scratch.join("notes.txt");
+        for f in [&file_a, &file_b, &file_local, &file_scratch] {
+            std::fs::write(f, "x").unwrap();
+        }
 
-        let a_str = dir_a.clone();
-        let b_str = dir_b.clone();
-        let resolve_live = |p: &Path| -> Option<String> {
-            if p.starts_with(&a_str) {
-                Some("acme/repo-a".into())
-            } else if p.starts_with(&b_str) {
-                Some("acme/repo-b".into())
+        let resolve_live = |p: &Path| -> ProbeOutcome {
+            if p.starts_with(&dir_a) {
+                ProbeOutcome::Repo("acme/repo-a".into())
+            } else if p.starts_with(&dir_b) {
+                ProbeOutcome::Repo("acme/repo-b".into())
+            } else if p.starts_with(&dir_remoteless) {
+                ProbeOutcome::UnattributableRepo
             } else {
-                None
+                ProbeOutcome::NonRepo
             }
         };
 
-        // 1. Single-repo session: pathless follow-up turns inherit the sole resolved repo.
+        // 1. Single-repo session: pathless follow-up inherits sole repo, while a group that ONLY
+        //    touched external `NonRepo` (`/tmp/scratch/notes.txt`) fails closed (`None`)!
         let tool_a = serde_json::json!({"Path": file_a.to_str().unwrap()}).to_string();
+        let tool_scratch = serde_json::json!({"Path": file_scratch.to_str().unwrap()}).to_string();
         let single = vec![
             AttributionTurn {
                 role: "user",
                 resolved_repo: None,
+                tainted: false,
                 blocks: vec![AttributionBlock {
                     block_type: "text",
                     text: "fix repo-a",
@@ -1024,6 +1133,7 @@ mod tests {
             AttributionTurn {
                 role: "assistant",
                 resolved_repo: None,
+                tainted: false,
                 blocks: vec![AttributionBlock {
                     block_type: "tool_use",
                     text: &tool_a,
@@ -1032,9 +1142,28 @@ mod tests {
             AttributionTurn {
                 role: "user",
                 resolved_repo: None,
+                tainted: false,
                 blocks: vec![AttributionBlock {
                     block_type: "text",
                     text: "looks good, thanks",
+                }],
+            },
+            AttributionTurn {
+                role: "user",
+                resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "text",
+                    text: "now read my external scratch notes",
+                }],
+            },
+            AttributionTurn {
+                role: "assistant",
+                resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "tool_use",
+                    text: &tool_scratch,
                 }],
             },
         ];
@@ -1044,25 +1173,22 @@ mod tests {
                 Some("acme/repo-a".into()),
                 Some("acme/repo-a".into()),
                 Some("acme/repo-a".into()),
+                None,
+                None,
             ]
         );
 
-        // 2. Multi-repo session: Group 0 -> repo-a (including Claude-style user tool_result!),
-        //    Group 1 -> repo-b, Group 2 (touches both) -> None, Group 3 (0 paths) -> None.
-        let tool_b = serde_json::json!({"TargetFile": file_b.to_str().unwrap()}).to_string();
-        let multi = vec![
-            // Group 0: repo-a + Claude-style role="user" tool_result + assistant reply
+        // 2. Mixed session touching Repo A + remote-less local `git init` Repo B:
+        //    - Group 0 (only Repo A) -> `Some("acme/repo-a")`
+        //    - Group 1 (Repo A + remote-less Repo B in same group) -> `None` (tainted!)
+        //    - Group 2 (only remote-less Repo B) -> `None` (tainted!)
+        //    - Group 3 (pathless summary) -> `None` (session is tainted!)
+        let tool_local = serde_json::json!({"Path": file_local.to_str().unwrap()}).to_string();
+        let mixed_unattr = vec![
             AttributionTurn {
                 role: "user",
                 resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "text",
-                    text: "inspect repo-a",
-                }],
-            },
-            AttributionTurn {
-                role: "assistant",
-                resolved_repo: None,
+                tainted: false,
                 blocks: vec![AttributionBlock {
                     block_type: "tool_use",
                     text: &tool_a,
@@ -1071,48 +1197,7 @@ mod tests {
             AttributionTurn {
                 role: "user",
                 resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "tool_result",
-                    text: "fn a() {}",
-                }],
-            },
-            AttributionTurn {
-                role: "assistant",
-                resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "text",
-                    text: "inspected repo-a",
-                }],
-            },
-            // Group 1: repo-b
-            AttributionTurn {
-                role: "user",
-                resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "text",
-                    text: "inspect repo-b",
-                }],
-            },
-            AttributionTurn {
-                role: "assistant",
-                resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "tool_use",
-                    text: &tool_b,
-                }],
-            },
-            // Group 2: mixed (touches both repo-a and repo-b) -> MUST fail closed!
-            AttributionTurn {
-                role: "user",
-                resolved_repo: None,
-                blocks: vec![AttributionBlock {
-                    block_type: "text",
-                    text: "compare both",
-                }],
-            },
-            AttributionTurn {
-                role: "assistant",
-                resolved_repo: None,
+                tainted: false,
                 blocks: vec![
                     AttributionBlock {
                         block_type: "tool_use",
@@ -1120,63 +1205,131 @@ mod tests {
                     },
                     AttributionBlock {
                         block_type: "tool_use",
-                        text: &tool_b,
+                        text: &tool_local,
                     },
                 ],
             },
-            // Group 3: 0 paths -> MUST fail closed!
             AttributionTurn {
                 role: "user",
                 resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "tool_use",
+                    text: &tool_local,
+                }],
+            },
+            AttributionTurn {
+                role: "user",
+                resolved_repo: None,
+                tainted: false,
                 blocks: vec![AttributionBlock {
                     block_type: "text",
-                    text: "summarize",
+                    text: "summary",
                 }],
             },
         ];
         assert_eq!(
-            infer_turn_repos_from_tool_use(&multi, resolve_live, |_| None),
-            vec![
-                Some("acme/repo-a".into()),
-                Some("acme/repo-a".into()),
-                Some("acme/repo-a".into()),
-                Some("acme/repo-a".into()),
-                Some("acme/repo-b".into()),
-                Some("acme/repo-b".into()),
-                None,
-                None,
-                None,
-            ]
+            infer_turn_repos_from_tool_use(&mixed_unattr, resolve_live, |_| None),
+            vec![Some("acme/repo-a".into()), None, None, None]
         );
 
-        // 3. Unique directory probes capped at MAX_TOOL_DIR_PROBES (32).
-        let mut tool_blocks_text = Vec::new();
-        for i in 0..45 {
-            let sub = tmp.path().join(format!("non-git-{i}"));
+        // 3. 33rd live subdir hitting `MAX_TOOL_DIR_PROBES` (32) fails closed instead of stamping
+        //    Repo A onto Private Repo B! Also verifies resolved turns spend ZERO live probe budget.
+        let mut sub_blocks = Vec::new();
+        for i in 0..MAX_TOOL_DIR_PROBES {
+            let sub = dir_a.join(format!("mod-{i}"));
             std::fs::create_dir_all(&sub).unwrap();
-            tool_blocks_text.push(serde_json::json!({"DirectoryPath": sub.to_str().unwrap()}).to_string());
+            let f = sub.join("lib.rs");
+            std::fs::write(&f, "x").unwrap();
+            sub_blocks.push(serde_json::json!({"Path": f.to_str().unwrap()}).to_string());
         }
-        let blocks: Vec<AttributionBlock<'_>> = tool_blocks_text
-            .iter()
-            .map(|t| AttributionBlock {
-                block_type: "tool_use",
-                text: t.as_str(),
-            })
-            .collect();
+        let tool_b = serde_json::json!({"Path": file_b.to_str().unwrap()}).to_string();
+        let already_resolved_tool = serde_json::json!({"DirectoryPath": dir_scratch.to_str().unwrap()}).to_string();
+
         let mut probe_calls = 0usize;
-        let _ = infer_turn_repos_from_tool_use(
-            &[AttributionTurn {
-                role: "assistant",
+        let capped_turns = vec![
+            // Turn 0: already resolved -> must spend ZERO probes!
+            AttributionTurn {
+                role: "user",
+                resolved_repo: Some("acme/repo-a"),
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "tool_use",
+                    text: &already_resolved_tool,
+                }],
+            },
+            // Group 1: 32 unique subdirs in Repo A -> consumes all 32 probes cleanly.
+            AttributionTurn {
+                role: "user",
                 resolved_repo: None,
-                blocks,
-            }],
-            |_| {
+                tainted: false,
+                blocks: sub_blocks
+                    .iter()
+                    .map(|t| AttributionBlock {
+                        block_type: "tool_use",
+                        text: t.as_str(),
+                    })
+                    .collect(),
+            },
+            // Group 2: 33rd live dir (Private Repo B) hits CapExceeded -> MUST fail closed (`None`),
+            // NEVER stamped as `acme/repo-a`!
+            AttributionTurn {
+                role: "user",
+                resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "tool_use",
+                    text: &tool_b,
+                }],
+            },
+            // Group 3: pathless follow-up in a cap-tainted session -> MUST fail closed (`None`)!
+            AttributionTurn {
+                role: "user",
+                resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "text",
+                    text: "done",
+                }],
+            },
+        ];
+        let capped_res = infer_turn_repos_from_tool_use(
+            &capped_turns,
+            |d| {
                 probe_calls += 1;
-                None
+                resolve_live(d)
             },
             |_| None,
         );
         assert_eq!(probe_calls, MAX_TOOL_DIR_PROBES);
+        assert_eq!(capped_res, vec![None, Some("acme/repo-a".into()), None, None]);
+
+        // 4. Deleted worktree `/tmp/batch-9/wt-a` whose parent `/tmp/batch-9` is ALSO deleted:
+        //    passes `p` itself to `resolve_deleted_path` and consumes ZERO live probe budget!
+        let batch_wt = tmp.path().join("gone-batch-9").join("wt-a");
+        let git_wt_cmd = serde_json::json!({
+            "CommandLine": format!("git -C '{}' status", batch_wt.display())
+        })
+        .to_string();
+        let mut live_calls_for_deleted = 0usize;
+        let del_res = infer_turn_repos_from_tool_use(
+            &[AttributionTurn {
+                role: "assistant",
+                resolved_repo: None,
+                tainted: false,
+                blocks: vec![AttributionBlock {
+                    block_type: "tool_use",
+                    text: &git_wt_cmd,
+                }],
+            }],
+            |_| {
+                live_calls_for_deleted += 1;
+                ProbeOutcome::NonRepo
+            },
+            |del| del.starts_with(&batch_wt).then(|| "acme/batch-svc".into()),
+        );
+        assert_eq!(live_calls_for_deleted, 0, "deleted parent must cost 0 live probes");
+        assert_eq!(del_res, vec![Some("acme/batch-svc".into())]);
     }
 
     #[test]

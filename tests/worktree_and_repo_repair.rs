@@ -198,7 +198,7 @@ async fn live_checkout_index_auto_populates_linked_worktrees_before_teardown() {
 
     let linked = tmp.path().join("linked-wt");
     add_git_worktree(&primary, &linked, "feat/linked");
-    let linked_canon = fs::canonicalize(&linked).unwrap();
+    let linked_canon = funes::traces::repo::canonicalize_local(&linked).unwrap();
 
     // Index a session in `primary` -> auto-registers `linked` in `repo-map.json`.
     let turns1 = tmp.path().join("turns1");
@@ -513,4 +513,311 @@ fn wait_lock_waits_for_store_lock_release_and_default_bails_with_ex_tempfail() {
     );
     release_thread.join().unwrap();
     support::assert_success(&waited);
+}
+
+#[test]
+fn no_embed_and_repair_succeed_with_empty_hf_home_and_offline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let empty_hf = tmp.path().join("empty-hf-cache");
+    fs::create_dir_all(&empty_hf).unwrap();
+
+    let repo_a = tmp.path().join("repo-a");
+    init_git_repo(&repo_a, "https://github.com/acme/offline-svc.git", None);
+    let gone_wt = tmp.path().join("gone-offline-wt");
+
+    let turns = tmp.path().join("turns");
+    fs::create_dir_all(&turns).unwrap();
+    fs::write(
+        turns.join("offline.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"s-off\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":0,\"ts\":\"2026-12-28T14:00:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"no-embed must never initialize model weights\"}}]}}\n",
+            serde_json::to_string(gone_wt.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    let run_strictly_offline = |args: &[&str]| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
+        cmd.args(args)
+            .env("FUNES_HOME", &home)
+            .env("HF_HOME", &empty_hf)
+            .env("HF_HUB_CACHE", empty_hf.join("hub"))
+            .env("HF_HUB_OFFLINE", "1")
+            .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+            .env("FUNES_NO_TELEMETRY", "1")
+            .env_remove("FUNES_MEMORY")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR");
+        cmd.output().unwrap()
+    };
+
+    support::assert_success(&run_strictly_offline(&[
+        "index",
+        turns.to_str().unwrap(),
+        "--no-embed",
+        "--yes",
+    ]));
+    support::assert_success(&run_strictly_offline(&[
+        "config",
+        "record-worktree",
+        gone_wt.to_str().unwrap(),
+        "--from-checkout",
+        repo_a.to_str().unwrap(),
+    ]));
+    let rep = run_strictly_offline(&["index", "--repair-repos", "--no-embed", "--yes"]);
+    support::assert_success(&rep);
+    assert!(
+        String::from_utf8_lossy(&rep.stdout).contains("repaired repo attribution: 1 chunk(s) across 1 session(s)"),
+        "{}",
+        String::from_utf8_lossy(&rep.stdout)
+    );
+}
+
+#[tokio::test]
+async fn repair_repos_handles_fork_origin_plus_upstream_split_turn_and_deleted_batch_parent() {
+    use arrow_array::RecordBatchIterator;
+    use funes::chunk;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+
+    let fork_dir = tmp.path().join("fork-checkout");
+    init_git_repo(
+        &fork_dir,
+        "git@github.com:corp/private-fork.git",
+        Some("https://github.com/oss/public-upstream.git"),
+    );
+
+    // Worktree inside a batch directory where BOTH `<wt>` AND `<batch>` parent dir are removed!
+    let batch_parent = tmp.path().join("batch-9");
+    let batch_wt = batch_parent.join("wt-a");
+    add_git_worktree(&fork_dir, &batch_wt, "feat/batch-wt");
+    let batch_wt_canon = funes::traces::repo::canonicalize_local(&batch_wt).unwrap();
+    support::assert_success(&funes_cmd(
+        &home,
+        &["config", "record-worktree", batch_wt_canon.to_str().unwrap()],
+    ));
+    fs::remove_dir_all(&batch_parent).unwrap();
+    assert!(!batch_parent.exists());
+
+    // Seed a dataset directly containing:
+    // 1. `s-fork-split`: same `turn_uuid` ("t-split") split into 2 chunks where chunk 0 has
+    //    `repo = "corp/private-fork oss/public-upstream"` + `cwd = fork_dir` and chunk 1 has `repo = ""`,
+    //    PLUS follow-up turns `t-tool` (`git -C <deleted batch_wt>`) and `t-followup` (pathless).
+    // 2. `s-ambig-fork`: chunk 0 has `repo = "corp/private-fork oss/public-upstream"` with `cwd = None`
+    //    (cannot disambiguate which remote was `origin`!) and chunk 1 on the same turn has `repo = ""`
+    //    — must NOT crash `fill_repos` and must leave chunk 1 fail-closed (`""`)!
+    let mk_chunk = |id: &str,
+                    sid: &str,
+                    tid: &str,
+                    seq: i64,
+                    bidx: i64,
+                    sidx: i64,
+                    role: &str,
+                    btype: &str,
+                    text: &str,
+                    repo: &str,
+                    cwd: Option<&str>| chunk::Chunk {
+        id: id.into(),
+        text: text.into(),
+        session_id: sid.into(),
+        workdir: String::new(),
+        turn_uuid: tid.into(),
+        parent_uuid: None,
+        seq,
+        ts: "2026-12-28T15:00:00Z".into(),
+        role: role.into(),
+        block_type: btype.into(),
+        tool_name: (btype == "tool_use").then(|| "run_command".into()),
+        source_path: String::new(),
+        block_idx: bidx,
+        split_idx: sidx,
+        harness: "agy".into(),
+        repo: repo.into(),
+        tool_use_id: None,
+        model: None,
+        is_error: None,
+        cwd: cwd.map(str::to_string),
+    };
+
+    let git_deleted_wt = format!(
+        "[tool_use run_command] {}",
+        serde_json::json!({"CommandLine": format!("git -C '{}' status", batch_wt_canon.display())})
+    );
+    let fork_str = fork_dir.to_str().unwrap();
+    let seeded = [
+        mk_chunk(
+            "fork-split-0",
+            "s-fork-split",
+            "t-split",
+            0,
+            0,
+            0,
+            "user",
+            "text",
+            "opening fork turn part 0",
+            "corp/private-fork oss/public-upstream",
+            Some(fork_str),
+        ),
+        mk_chunk(
+            "fork-split-1",
+            "s-fork-split",
+            "t-split",
+            0,
+            0,
+            1,
+            "user",
+            "text",
+            "opening fork turn part 1",
+            "",
+            Some(fork_str),
+        ),
+        mk_chunk(
+            "fork-tool-0",
+            "s-fork-split",
+            "t-tool",
+            1,
+            0,
+            0,
+            "assistant",
+            "tool_use",
+            &git_deleted_wt,
+            "",
+            None,
+        ),
+        mk_chunk(
+            "fork-follow-0",
+            "s-fork-split",
+            "t-followup",
+            2,
+            0,
+            0,
+            "user",
+            "text",
+            "follow-up question with no paths",
+            "",
+            None,
+        ),
+        mk_chunk(
+            "ambig-0",
+            "s-ambig-fork",
+            "t-ambig",
+            0,
+            0,
+            0,
+            "user",
+            "text",
+            "ambiguous fork stub without cwd part 0",
+            "corp/private-fork oss/public-upstream",
+            None,
+        ),
+        mk_chunk(
+            "ambig-1",
+            "s-ambig-fork",
+            "t-ambig",
+            0,
+            0,
+            1,
+            "user",
+            "text",
+            "ambiguous fork stub without cwd part 1",
+            "",
+            None,
+        ),
+    ];
+
+    fs::create_dir_all(home.join("memory")).unwrap();
+    let uri = dataset::table_uri(home.join("memory"));
+    // Create the local memory schema cleanly via `funes index` on a 1-line bootstrap file, then append `seeded`.
+    let boot = tmp.path().join("boot");
+    fs::create_dir_all(&boot).unwrap();
+    support::write_session(&boot, "boot-sess", &["bootstrap schema"]);
+    support::assert_success(&funes_cmd(
+        &home,
+        &["index", boot.to_str().unwrap(), "--no-embed", "--yes"],
+    ));
+
+    {
+        let mut ds = dataset::open(&uri, HashMap::new()).await.unwrap();
+        let target_schema = std::sync::Arc::new(arrow_schema::Schema::from(ds.schema()));
+        let s = |f: &dyn Fn(&chunk::Chunk) -> Option<&str>| -> arrow_array::ArrayRef {
+            std::sync::Arc::new(arrow_array::StringArray::from(seeded.iter().map(f).collect::<Vec<_>>()))
+        };
+        let n = |f: &dyn Fn(&chunk::Chunk) -> i64| -> arrow_array::ArrayRef {
+            std::sync::Arc::new(arrow_array::Int64Array::from(
+                seeded.iter().map(|c| Some(f(c))).collect::<Vec<_>>(),
+            ))
+        };
+        let null_vecs: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::FixedSizeListArray::from_iter_primitive::<
+                arrow_array::types::Float32Type,
+                _,
+                _,
+            >(
+                seeded.iter().map(|_| None::<Vec<Option<f32>>>), dataset::DIM
+            ));
+        let null_bools: arrow_array::ArrayRef =
+            std::sync::Arc::new(arrow_array::BooleanArray::from(vec![None; seeded.len()]));
+        let batch = arrow_array::RecordBatch::try_new(
+            target_schema.clone(),
+            vec![
+                s(&|c| Some(c.id.as_str())),
+                s(&|c| Some(c.text.as_str())),
+                s(&|c| Some(c.session_id.as_str())),
+                s(&|c| Some(c.workdir.as_str())),
+                s(&|c| Some(c.turn_uuid.as_str())),
+                s(&|c| c.parent_uuid.as_deref()),
+                n(&|c| c.seq),
+                s(&|c| Some(c.ts.as_str())),
+                s(&|c| Some(c.role.as_str())),
+                s(&|c| Some(c.block_type.as_str())),
+                s(&|c| c.tool_name.as_deref()),
+                s(&|c| Some(c.source_path.as_str())),
+                n(&|c| c.block_idx),
+                n(&|c| c.split_idx),
+                null_vecs,
+                s(&|c| Some(c.harness.as_str())),
+                s(&|c| Some(c.repo.as_str())),
+                s(&|c| c.tool_use_id.as_deref()),
+                s(&|c| c.model.as_deref()),
+                null_bools,
+                s(&|c| c.cwd.as_deref()),
+            ],
+        )
+        .unwrap();
+        ds.append(RecordBatchIterator::new([Ok(batch)], target_schema), None)
+            .await
+            .unwrap();
+    }
+
+    let rep = funes_cmd(&home, &["index", "--repair-repos", "--no-embed", "--yes"]);
+    support::assert_success(&rep);
+    let rep_stdout = String::from_utf8_lossy(&rep.stdout);
+    assert!(
+        rep_stdout.contains("repaired repo attribution: 3 chunk(s) across 1 session(s)"),
+        "{rep_stdout}"
+    );
+
+    let ds = dataset::open(&uri, HashMap::new()).await.unwrap();
+    let batches = dataset::scan_rows(&ds, &["id", "repo"], None, None).await.unwrap();
+    let mut by_id = HashMap::new();
+    for b in &batches {
+        let ids = dataset::strs(b, "id");
+        let repos = dataset::strs(b, "repo");
+        for i in 0..b.num_rows() {
+            by_id.insert(ids.get(i).to_string(), repos.get(i).to_string());
+        }
+    }
+    // Split chunk 1, deleted-batch-parent tool_use turn, and pathless follow-up all repair to
+    // authoritative `origin` (`corp/private-fork`) — NEVER `oss/public-upstream`!
+    assert_eq!(by_id["fork-split-0"], "corp/private-fork oss/public-upstream");
+    assert_eq!(by_id["fork-split-1"], "corp/private-fork");
+    assert_eq!(by_id["fork-tool-0"], "corp/private-fork");
+    assert_eq!(by_id["fork-follow-0"], "corp/private-fork");
+    // Ambiguous multi-remote stub without `cwd` stays fail-closed (`""`) without crashing!
+    assert_eq!(by_id["ambig-0"], "corp/private-fork oss/public-upstream");
+    assert_eq!(by_id["ambig-1"], "");
 }

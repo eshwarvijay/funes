@@ -462,10 +462,10 @@ struct Indexer {
     include_thinking: bool,
     repo_filter: Option<String>,
     repair_repos: bool,
-    /// cwd → `(chunk_repo, authoritative_origin)` so each distinct checkout runs `git` once.
-    repo_cache: HashMap<String, (String, Option<String>)>,
-    /// Live directory → authoritative `origin_of_cwd` cache for `tool_use` probes and repair.
-    origin_cache: HashMap<PathBuf, Option<String>>,
+    /// cwd → `(chunk_repo, authoritative_origin, tainted_checkout)` so each distinct checkout runs `git` once.
+    repo_cache: HashMap<String, (String, Option<String>, bool)>,
+    /// Live directory → [`repo::ProbeOutcome`] cache for `tool_use` probes and repair.
+    live_probe_cache: HashMap<PathBuf, repo::ProbeOutcome>,
     /// Durable worktree lease map loaded at open and updated as live checkouts are encountered.
     repo_map: RepoMap,
     /// Canonical git top-level roots already persisted to `repo-map.json` during this run.
@@ -610,7 +610,7 @@ impl Indexer {
             repo_filter: opts.repo_filter,
             repair_repos: opts.repair_repos,
             repo_cache: HashMap::new(),
-            origin_cache: HashMap::new(),
+            live_probe_cache: HashMap::new(),
             repo_map,
             recorded_worktree_roots: HashSet::new(),
             state,
@@ -740,19 +740,21 @@ impl Indexer {
 
         // Resolve each turn's `cwd` (live checkout -> auto-register worktrees; deleted -> repo-map),
         // then run fail-closed `tool_use` path attribution per session for any unresolved turns.
-        let mut turn_repos: Vec<(String, Option<String>)> = Vec::with_capacity(turns.len());
+        let mut turn_repos: Vec<(String, Option<String>, bool)> = Vec::with_capacity(turns.len());
         let mut by_session: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for (ti, t) in turns.iter().enumerate() {
             let resolved = match &t.cwd {
                 Some(cwd) => self.repo_for_with_origin(cwd),
-                None => (String::new(), None),
+                None => (String::new(), None, false),
             };
             turn_repos.push(resolved);
             by_session.entry(t.session_id.as_str()).or_default().push(ti);
         }
 
         for turn_indices in by_session.values() {
-            let has_unresolved = turn_indices.iter().any(|&ti| turn_repos[ti].0.is_empty());
+            let has_unresolved = turn_indices
+                .iter()
+                .any(|&ti| turn_repos[ti].0.is_empty() && !turn_repos[ti].2);
             let has_tool_use = turn_indices
                 .iter()
                 .any(|&ti| turns[ti].blocks.iter().any(|b| b.block_type == "tool_use"));
@@ -761,31 +763,26 @@ impl Indexer {
             }
             let attr_turns: Vec<repo::AttributionTurn<'_>> = turn_indices
                 .iter()
-                .map(|&ti| {
-                    let existing = turn_repos[ti]
-                        .1
-                        .as_deref()
-                        .or_else(|| (!turn_repos[ti].0.is_empty()).then_some(turn_repos[ti].0.as_str()));
-                    repo::AttributionTurn {
-                        role: turns[ti].role.as_str(),
-                        resolved_repo: existing,
-                        blocks: turns[ti]
-                            .blocks
-                            .iter()
-                            .map(|b| repo::AttributionBlock {
-                                block_type: b.block_type.as_str(),
-                                text: b.text.as_str(),
-                            })
-                            .collect(),
-                    }
+                .map(|&ti| repo::AttributionTurn {
+                    role: turns[ti].role.as_str(),
+                    resolved_repo: turn_repos[ti].1.as_deref(),
+                    tainted: turn_repos[ti].2,
+                    blocks: turns[ti]
+                        .blocks
+                        .iter()
+                        .map(|b| repo::AttributionBlock {
+                            block_type: b.block_type.as_str(),
+                            text: b.text.as_str(),
+                        })
+                        .collect(),
                 })
                 .collect();
-            let inferred = self.infer_session_tool_use_repos(&attr_turns, &[]);
+            let inferred = self.infer_session_tool_use_repos(&attr_turns);
             for (pos, inf) in inferred.into_iter().enumerate() {
                 if let Some(r) = inf {
                     let ti = turn_indices[pos];
-                    if turn_repos[ti].0.is_empty() {
-                        turn_repos[ti] = (r.clone(), Some(r));
+                    if turn_repos[ti].0.is_empty() && !turn_repos[ti].2 {
+                        turn_repos[ti] = (r.clone(), Some(r), false);
                     }
                 }
             }
@@ -876,62 +873,81 @@ impl Indexer {
         Ok(consumed)
     }
 
-    /// Resolve `cwd` to `(chunk_repo, authoritative_origin)`, auto-populating `repo-map.json`
-    /// once per unique live git top-level and falling back to `repo_map.resolve_deleted` when
-    /// `cwd` no longer exists on disk.
-    fn repo_for_with_origin(&mut self, cwd: &str) -> (String, Option<String>) {
+    /// Resolve `cwd` to `(chunk_repo, authoritative_origin, tainted_checkout)`, auto-populating
+    /// `repo-map.json` once per unique live git top-level and falling back to
+    /// `repo_map.resolve_deleted` when `cwd` no longer exists on disk.
+    fn repo_for_with_origin(&mut self, cwd: &str) -> (String, Option<String>, bool) {
         if let Some(cached) = self.repo_cache.get(cwd) {
             return cached.clone();
         }
         let path = Path::new(cwd);
         let resolved = if path.is_dir() {
             let all = repo::of_cwd(cwd);
-            let origin = if all.is_empty() {
-                None
+            let orig = repo::origin_of_cwd(cwd).filter(|r| repo::validate_repo(r).is_ok());
+            if let Some(ref origin_id) = orig {
+                self.record_live_worktrees_once(path, origin_id);
+                (all, orig, false)
+            } else if !all.is_empty() || repo::top_level_of_cwd(cwd).is_some() {
+                // Live git checkout lacking an unambiguous `origin` remote.
+                (all, None, true)
             } else {
-                let orig = repo::origin_of_cwd(cwd).filter(|r| repo::validate_repo(r).is_ok());
-                if let Some(ref origin_id) = orig {
-                    self.record_live_worktrees_once(path, origin_id);
-                }
-                orig
-            };
-            (all, origin)
+                // Live non-git directory (e.g. parent workspace folder).
+                (String::new(), None, false)
+            }
         } else if !path.exists() {
             match self.repo_map.resolve_deleted(cwd) {
-                Some(origin) => (origin.clone(), Some(origin)),
-                None => (String::new(), None),
+                Some(origin) => (origin.clone(), Some(origin), false),
+                None => (String::new(), None, false),
             }
         } else {
-            (String::new(), None)
+            (String::new(), None, false)
         };
         self.repo_cache.insert(cwd.to_string(), resolved.clone());
         resolved
     }
 
-    fn origin_for_live_dir(&mut self, dir: &Path) -> Option<String> {
-        if let Some(cached) = self.origin_cache.get(dir) {
+    fn probe_live_dir(&mut self, dir: &Path) -> repo::ProbeOutcome {
+        if let Some(cached) = self.live_probe_cache.get(dir) {
             return cached.clone();
         }
-        let res = dir
-            .to_str()
-            .and_then(repo::origin_of_cwd)
-            .filter(|r| repo::validate_repo(r).is_ok());
-        if let Some(ref origin_id) = res {
+        let outcome = repo::probe_live_directory(dir);
+        if let repo::ProbeOutcome::Repo(ref origin_id) = outcome {
             self.record_live_worktrees_once(dir, origin_id);
         }
-        self.origin_cache.insert(dir.to_path_buf(), res.clone());
-        res
+        self.live_probe_cache.insert(dir.to_path_buf(), outcome.clone());
+        outcome
     }
 
-    fn record_live_worktrees_once(&mut self, dir: &Path, origin_id: &str) {
-        let Some(dir_str) = dir.to_str() else {
-            return;
-        };
-        let Some(top) = repo::top_level_of_cwd(dir_str) else {
-            return;
-        };
-        let canonical_top = std::fs::canonicalize(&top).unwrap_or_else(|_| top.clone());
-        let is_new_root = self.recorded_worktree_roots.insert(canonical_top.clone());
+    fn disambiguate_stub_repo(&mut self, raw_repo: &str, cwd: Option<&str>) -> Option<String> {
+        if let Ok(valid) = repo::validate_repo(raw_repo) {
+            return Some(valid.to_string());
+        }
+        // Space-joined multi-remote value (such as `"corp/fork oss/upstream"` from `of_cwd`):
+        // resolve `cwd` to recover the checkout's single authoritative `origin`.
+        let cwd_str = cwd?;
+        let p = Path::new(cwd_str);
+        let origin = if p.is_dir() {
+            match self.probe_live_dir(p) {
+                repo::ProbeOutcome::Repo(orig) => Some(orig),
+                _ => None,
+            }
+        } else if !p.exists() {
+            self.repo_map.resolve_deleted(cwd_str)
+        } else {
+            None
+        }?;
+        (repo::validate_repo(&origin).is_ok() && repo::matches_repo(raw_repo, &origin)).then_some(origin)
+    }
+
+    fn collect_worktrees_for_root(
+        recorded_roots: &mut HashSet<PathBuf>,
+        dir: &Path,
+        origin_id: &str,
+    ) -> Option<Vec<PathBuf>> {
+        let dir_str = dir.to_str()?;
+        let top = repo::top_level_of_cwd(dir_str)?;
+        let canonical_top = repo::canonicalize_local(&top).unwrap_or_else(|_| top.clone());
+        let is_new_root = recorded_roots.insert(canonical_top.clone());
 
         let mut paths = Vec::new();
         if is_new_root {
@@ -943,7 +959,7 @@ impl Indexer {
                 if !paths.contains(&wt) {
                     paths.push(wt.clone());
                 }
-                if let Ok(canon_wt) = std::fs::canonicalize(&wt) {
+                if let Ok(canon_wt) = repo::canonicalize_local(&wt) {
                     if !paths.contains(&canon_wt) {
                         paths.push(canon_wt);
                     }
@@ -951,60 +967,52 @@ impl Indexer {
             }
         }
         if let Some(logical) = repo_map::logical_top_level(dir, &canonical_top) {
-            if !paths.contains(&logical) && self.recorded_worktree_roots.insert(logical.clone()) {
+            if !paths.contains(&logical) && recorded_roots.insert(logical.clone()) {
                 paths.push(logical);
             }
         }
         if !paths.is_empty() {
-            let _ = self.repo_map.insert_in_memory(&paths, origin_id);
             let _ = RepoMap::record_paths(&paths, origin_id);
+            Some(paths)
+        } else {
+            None
         }
     }
 
-    fn infer_session_tool_use_repos(
-        &mut self,
-        turns: &[repo::AttributionTurn<'_>],
-        prior_session_repos: &[String],
-    ) -> Vec<Option<String>> {
-        // Split borrows cleanly: `origin_cache` / `recorded_worktree_roots` for live probes vs
-        // `repo_map` for deleted paths.
-        let mut live_probes: Vec<PathBuf> = Vec::new();
-        for t in turns {
-            for b in &t.blocks {
-                if b.block_type == "tool_use" {
-                    for raw in repo::extract_tool_use_paths(b.text) {
-                        let p = Path::new(&raw);
-                        if p.exists() {
-                            if let Some(d) = if p.is_dir() { Some(p) } else { p.parent() } {
-                                if !live_probes.iter().any(|x| x == d) && live_probes.len() < repo::MAX_TOOL_DIR_PROBES
-                                {
-                                    live_probes.push(d.to_path_buf());
-                                }
-                            }
-                        } else if let Some(parent) = p.parent() {
-                            if parent.is_dir()
-                                && !live_probes.iter().any(|x| x == parent)
-                                && live_probes.len() < repo::MAX_TOOL_DIR_PROBES
-                            {
-                                live_probes.push(parent.to_path_buf());
-                            }
-                        }
+    fn record_live_worktrees_once(&mut self, dir: &Path, origin_id: &str) {
+        if let Some(paths) = Self::collect_worktrees_for_root(&mut self.recorded_worktree_roots, dir, origin_id) {
+            let _ = self.repo_map.insert_in_memory(&paths, origin_id);
+        }
+    }
+
+    fn infer_session_tool_use_repos(&mut self, turns: &[repo::AttributionTurn<'_>]) -> Vec<Option<String>> {
+        let mut newly_recorded: Vec<(Vec<PathBuf>, String)> = Vec::new();
+        let live_probe_cache = &mut self.live_probe_cache;
+        let recorded_roots = &mut self.recorded_worktree_roots;
+        let repo_map = &self.repo_map;
+
+        let inferred = repo::infer_turn_repos_from_tool_use(
+            turns,
+            |dir| {
+                if let Some(cached) = live_probe_cache.get(dir) {
+                    return cached.clone();
+                }
+                let out = repo::probe_live_directory(dir);
+                if let repo::ProbeOutcome::Repo(ref origin_id) = out {
+                    if let Some(paths) = Self::collect_worktrees_for_root(recorded_roots, dir, origin_id) {
+                        newly_recorded.push((paths, origin_id.clone()));
                     }
                 }
-            }
-        }
-        for dir in live_probes {
-            let _ = self.origin_for_live_dir(&dir);
-        }
-
-        let origin_cache = &self.origin_cache;
-        let repo_map = &self.repo_map;
-        repo::infer_turn_repos_from_tool_use_with_prior(
-            turns,
-            prior_session_repos,
-            |dir| origin_cache.get(dir).and_then(Clone::clone),
+                live_probe_cache.insert(dir.to_path_buf(), out.clone());
+                out
+            },
             |del| del.to_str().and_then(|s| repo_map.resolve_deleted(s)),
-        )
+        );
+
+        for (paths, origin_id) in newly_recorded {
+            let _ = self.repo_map.insert_in_memory(&paths, &origin_id);
+        }
+        inferred
     }
 
     /// Scan unattributed chunks (`repo == ""`) in the local dataset, resolve each session via
@@ -1041,6 +1049,7 @@ impl Indexer {
             role: String,
             cwd: Option<String>,
             existing_repo: Option<String>,
+            tainted: bool,
             chunk_ids: Vec<String>,
             blocks: BTreeMap<i64, ReconstructedBlock>,
         }
@@ -1054,6 +1063,7 @@ impl Indexer {
                 role: row.role.clone(),
                 cwd: row.cwd.clone(),
                 existing_repo: None,
+                tainted: false,
                 chunk_ids: Vec::new(),
                 blocks: BTreeMap::new(),
             });
@@ -1089,11 +1099,23 @@ impl Indexer {
         for (sid, mut turns_map) in sessions_map {
             if let Some(stubs) = stubs_by_session.get(&sid) {
                 for (stub_idx, stub) in stubs.iter().enumerate() {
+                    let effective_cwd = stub
+                        .cwd
+                        .as_deref()
+                        .or_else(|| turns_map.get(&stub.turn_uuid).and_then(|e| e.cwd.as_deref()))
+                        .map(str::to_string);
+                    let disambiguated = self.disambiguate_stub_repo(&stub.repo, effective_cwd.as_deref());
                     turns_map
                         .entry(stub.turn_uuid.clone())
-                        .and_modify(|e| {
-                            if e.existing_repo.is_none() {
-                                e.existing_repo = Some(stub.repo.clone());
+                        .and_modify(|e| match &disambiguated {
+                            Some(origin) => {
+                                if e.existing_repo.is_none() && !e.tainted {
+                                    e.existing_repo = Some(origin.clone());
+                                }
+                            }
+                            None => {
+                                e.existing_repo = None;
+                                e.tainted = true;
                             }
                         })
                         .or_insert_with(|| {
@@ -1112,8 +1134,9 @@ impl Indexer {
                                 seq: stub.seq,
                                 order: usize::MAX - stubs.len() + stub_idx,
                                 role: stub.role.clone(),
-                                cwd: None,
-                                existing_repo: Some(stub.repo.clone()),
+                                cwd: effective_cwd,
+                                tainted: disambiguated.is_none(),
+                                existing_repo: disambiguated,
                                 chunk_ids: Vec::new(),
                                 blocks,
                             }
@@ -1124,24 +1147,32 @@ impl Indexer {
             turns_vec.sort_by_key(|t| (t.seq, t.order));
 
             let mut resolved_per_turn: Vec<Option<String>> = Vec::with_capacity(turns_vec.len());
+            let mut tainted_per_turn: Vec<bool> = Vec::with_capacity(turns_vec.len());
             let mut joined_blocks_per_turn: Vec<Vec<(String, String)>> = Vec::with_capacity(turns_vec.len());
 
             for t in &turns_vec {
-                let cwd_res = match (&t.existing_repo, &t.cwd) {
-                    (Some(existing), _) => Some(existing.clone()),
-                    (None, Some(cwd)) => {
-                        let p = Path::new(cwd);
-                        if p.is_dir() {
-                            self.origin_for_live_dir(p)
-                        } else if !p.exists() {
-                            self.repo_map.resolve_deleted(cwd)
-                        } else {
-                            None
+                let (cwd_res, cwd_tainted) = if t.tainted {
+                    (None, true)
+                } else if let Some(existing) = &t.existing_repo {
+                    (Some(existing.clone()), false)
+                } else if let Some(cwd) = &t.cwd {
+                    let p = Path::new(cwd);
+                    if p.is_dir() {
+                        match self.probe_live_dir(p) {
+                            repo::ProbeOutcome::Repo(orig) => (Some(orig), false),
+                            repo::ProbeOutcome::UnattributableRepo | repo::ProbeOutcome::CapExceeded => (None, true),
+                            repo::ProbeOutcome::NonRepo => (None, false),
                         }
+                    } else if !p.exists() {
+                        (self.repo_map.resolve_deleted(cwd), false)
+                    } else {
+                        (None, false)
                     }
-                    (None, None) => None,
+                } else {
+                    (None, false)
                 };
                 resolved_per_turn.push(cwd_res);
+                tainted_per_turn.push(cwd_tainted);
 
                 let joined: Vec<(String, String)> = t
                     .blocks
@@ -1160,7 +1191,10 @@ impl Indexer {
                 joined_blocks_per_turn.push(joined);
             }
 
-            let has_unresolved = resolved_per_turn.iter().any(Option::is_none);
+            let has_unresolved = resolved_per_turn
+                .iter()
+                .zip(tainted_per_turn.iter())
+                .any(|(res, &tainted)| res.is_none() && !tainted);
             let has_tool_use = joined_blocks_per_turn
                 .iter()
                 .any(|bs| bs.iter().any(|(bt, _)| bt == "tool_use"));
@@ -1171,6 +1205,7 @@ impl Indexer {
                     .map(|(idx, t)| repo::AttributionTurn {
                         role: t.role.as_str(),
                         resolved_repo: resolved_per_turn[idx].as_deref(),
+                        tainted: tainted_per_turn[idx],
                         blocks: joined_blocks_per_turn[idx]
                             .iter()
                             .map(|(bt, txt)| repo::AttributionBlock {
@@ -1180,9 +1215,9 @@ impl Indexer {
                             .collect(),
                     })
                     .collect();
-                let inferred = self.infer_session_tool_use_repos(&attr_turns, &[]);
+                let inferred = self.infer_session_tool_use_repos(&attr_turns);
                 for (idx, inf) in inferred.into_iter().enumerate() {
-                    if resolved_per_turn[idx].is_none() {
+                    if resolved_per_turn[idx].is_none() && !tainted_per_turn[idx] {
                         resolved_per_turn[idx] = inf;
                     }
                 }
@@ -1191,9 +1226,11 @@ impl Indexer {
             let mut session_repaired = false;
             for (idx, t) in turns_vec.into_iter().enumerate() {
                 if let Some(repo_id) = &resolved_per_turn[idx] {
-                    for cid in t.chunk_ids {
-                        updates_owned.push((cid, repo_id.clone()));
-                        session_repaired = true;
+                    if repo::validate_repo(repo_id).is_ok() {
+                        for cid in t.chunk_ids {
+                            updates_owned.push((cid, repo_id.clone()));
+                            session_repaired = true;
+                        }
                     }
                 }
             }

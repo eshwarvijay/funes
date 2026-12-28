@@ -210,11 +210,7 @@ pub fn trust_repo(path: Option<&Path>) -> Result<String> {
     if !raw_dir.is_dir() {
         bail!("{} is not a directory", raw_dir.display());
     }
-    let dir = if raw_dir.is_absolute() {
-        raw_dir
-    } else {
-        std::fs::canonicalize(&raw_dir).with_context(|| format!("resolving {}", raw_dir.display()))?
-    };
+    let dir = traces::repo::canonicalize_local(&raw_dir).with_context(|| format!("resolving {}", raw_dir.display()))?;
     let dir_str = dir.to_string_lossy();
     let repo = traces::repo::origin_of_cwd(&dir_str).ok_or_else(|| {
         anyhow!(
@@ -273,12 +269,8 @@ pub fn record_worktree(path: &Path, from_checkout: Option<&Path>) -> Result<Stri
             if !checkout.is_dir() {
                 bail!("`--from-checkout` {} is not an existing directory", checkout.display());
             }
-            let checkout_abs = if checkout.is_absolute() {
-                checkout.to_path_buf()
-            } else {
-                std::fs::canonicalize(checkout)
-                    .with_context(|| format!("resolving `--from-checkout` {}", checkout.display()))?
-            };
+            let checkout_abs = traces::repo::canonicalize_local(checkout)
+                .with_context(|| format!("resolving `--from-checkout` {}", checkout.display()))?;
             let (checkout_origin, checkout_canonical_top, _) = repo_map::verified_live_checkout(&checkout_abs)?;
             if clean_path.exists() {
                 let (path_origin, _, path_tops) = repo_map::verified_live_checkout(&clean_path)?;
@@ -300,7 +292,7 @@ pub fn record_worktree(path: &Path, from_checkout: Option<&Path>) -> Result<Stri
                 }
                 let mut paths = vec![clean_path.clone()];
                 if let (Some(parent), Some(name)) = (clean_path.parent(), clean_path.file_name()) {
-                    if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    if let Ok(canon_parent) = traces::repo::canonicalize_local(parent) {
                         let canon_target = canon_parent.join(name);
                         if !checkout_canonical_top.starts_with(&canon_target)
                             && canon_target != clean_path
