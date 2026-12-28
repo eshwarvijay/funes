@@ -70,10 +70,7 @@ pub fn normalize_abs_key(path: &Path) -> Result<String> {
             raw
         );
     }
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        normalized.push(comp.as_os_str());
-    }
+    let normalized: PathBuf = path.components().collect();
     let key = normalized
         .to_str()
         .ok_or_else(|| anyhow!("worktree path is not valid UTF-8: {}", normalized.display()))?
@@ -482,6 +479,8 @@ mod tests {
         // Hold `store.lock` via `MemoryLock` while recording and reading `repo-map.json`.
         let _held_store_lock = crate::memory::lock::MemoryLock::acquire_in(&mem_dir).unwrap();
 
+        let bad_traversal = format!("{}/../key", tmp.path().display());
+        let bad_repo_key = tmp.path().join("clean-bad-repo");
         std::fs::write(
             &map_path,
             serde_json::json!({
@@ -492,12 +491,12 @@ mod tests {
                         "created_at": "2020-01-01T00:00:00Z",
                         "updated_at": "2020-01-01T00:00:00Z"
                     },
-                    "/bad/../key": {
+                    bad_traversal: {
                         "repo": "acme/ok",
                         "created_at": "2020-01-01T00:00:00Z",
                         "updated_at": "2020-01-01T00:00:00Z"
                     },
-                    "/clean/bad-repo": {
+                    bad_repo_key.to_str().unwrap(): {
                         "repo": "acme/bad repo",
                         "created_at": "2020-01-01T00:00:00Z",
                         "updated_at": "2020-01-01T00:00:00Z"
@@ -527,9 +526,10 @@ mod tests {
         let map_path = tmp.path().join("repo-map.json");
         let lock_path = tmp.path().join("repo-map.lock");
 
-        // Reject relative paths, root `/`, and space-joined multi-remotes.
+        // Reject relative paths, filesystem roots (`/` and `C:\`), and space-joined multi-remotes.
         assert!(RepoMap::record_paths_at(&map_path, &lock_path, &[PathBuf::from("relative/wt")], "acme/app").is_err());
         assert!(RepoMap::record_paths_at(&map_path, &lock_path, &[PathBuf::from("/")], "acme/app").is_err());
+        assert!(RepoMap::record_paths_at(&map_path, &lock_path, &[PathBuf::from(r"C:\")], "acme/app").is_err());
         assert!(RepoMap::record_paths_at(
             &map_path,
             &lock_path,

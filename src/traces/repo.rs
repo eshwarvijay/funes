@@ -947,7 +947,10 @@ mod tests {
             );
             assert!(git_cmd(bad).is_none(), "git_cmd must reject {bad:?}");
         }
-        assert!(git_cmd("/tmp/clean-repo").is_some());
+        let tmp = tempfile::tempdir().unwrap();
+        let clean = tmp.path().join("clean-repo");
+        assert!(is_clean_local_abs_path(clean.to_str().unwrap()));
+        assert!(git_cmd(clean.to_str().unwrap()).is_some());
     }
 
     #[test]
@@ -1070,20 +1073,28 @@ mod tests {
 
     #[test]
     fn extract_tool_use_paths_parses_anchored_git_and_rejects_unsafe_paths() {
+        #[cfg(unix)]
+        let work = "/work";
+        #[cfg(windows)]
+        let work = "C:/work";
+
+        let path_a = format!("{work}/repo-a/src/lib.rs");
+        let path_b = format!("{work}/repo b");
+        let search_escaped = format!("{work}/repo-a/../escaped");
+        let cmd_line = format!(
+            "echo 'git -C {work}/ignored status' && PATH=/bin git -c core.hooksPath=/dev/null -C '{path_b}' commit -m 'from git -C {work}/msg-ignored'"
+        );
         let json = serde_json::json!({
-            "Path": "/work/repo-a/src/lib.rs",
+            "Path": path_a,
             "TargetFile": "//evil.example/share/a.rs",
             "file_path": r"/\evil.example\share\b.rs",
             "DirectoryPath": "relative/dir",
-            "SearchPath": "/work/repo-a/../escaped",
-            "CommandLine": "echo 'git -C /work/ignored status' && PATH=/bin git -c core.hooksPath=/dev/null -C '/work/repo b' commit -m 'from git -C /work/msg-ignored'",
+            "SearchPath": search_escaped,
+            "CommandLine": cmd_line,
         })
         .to_string();
         let got = extract_tool_use_paths(&json);
-        assert_eq!(
-            got,
-            vec!["/work/repo-a/src/lib.rs".to_string(), "/work/repo b".to_string()]
-        );
+        assert_eq!(got, vec![path_a, path_b]);
     }
 
     #[test]
