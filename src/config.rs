@@ -6,7 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,9 @@ use crate::{gcs, home, hub, traces};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Optional author identity stamped onto chunks published to remote memories.
+    #[serde(default, skip_serializing_if = "IdentityConfig::is_empty")]
+    pub identity: IdentityConfig,
     /// Optional GCP Cloud Storage (`gs://`) transport overrides.
     #[serde(default)]
     pub gcs: GcsConfig,
@@ -26,6 +30,155 @@ pub struct Config {
     /// Optional per-repository remote mapping (`"owner/name" = "alias-or-remote-uri"`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repo_remotes: BTreeMap<String, String>,
+}
+
+/// Optional `[identity]` settings in `$FUNES_HOME/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdentityConfig {
+    /// Author handle or email stamped onto chunks pushed to remote memories (`pushed_by`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+impl IdentityConfig {
+    /// Whether no `[identity]` fields are configured.
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none()
+    }
+}
+
+/// Validate an author identity (`pushed_by`): trims outer ASCII whitespace, enforces length
+/// `1..=128` printable ASCII graphic characters, and matches
+/// `^[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}(@[A-Za-z0-9.-]{1,63})?$`.
+///
+/// Rejects `"Name <email>"`, internal whitespace, ANSI/BiDi/control chars, SQL quotes, and long
+/// non-handle secrets.
+pub fn validate_author(raw: &str) -> Result<String> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || trimmed.len() > 128 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!(
+            "invalid author {raw:?}: expected an ASCII handle or email (`alice` or `alice@example.com`, 1..=128 chars, no spaces or angle brackets)"
+        );
+    }
+    let valid_handle = |s: &str| {
+        (1..=64).contains(&s.len())
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .skip(1)
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+    };
+    let ok = match trimmed.split_once('@') {
+        None => valid_handle(trimmed),
+        Some((local, domain)) => {
+            valid_handle(local)
+                && (1..=63).contains(&domain.len())
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }
+    };
+    if !ok {
+        bail!(
+            "invalid author {raw:?}: expected an ASCII handle or email matching `^[A-Za-z0-9][A-Za-z0-9._%+-]{{0,63}}(@[A-Za-z0-9.-]{{1,63}})?$`"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Build a hardened `git` command with fsmonitor/hooks disabled and hook-inherited `GIT_*`
+/// environment variables scrubbed.
+fn hardened_git() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    cmd
+}
+
+/// Safe absolute directory string for passing to `git -C <dir>`, or `None` if `dir` does not exist
+/// or looks unsafe (leading `-`, UNC/device prefix, control chars).
+fn safe_git_dir(cwd: &Path) -> Option<String> {
+    if !cwd.is_dir() {
+        return None;
+    }
+    let abs = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(cwd)
+    };
+    #[cfg(windows)]
+    {
+        let valid_disk = matches!(
+            abs.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+        );
+        if !valid_disk {
+            return None;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = Component::RootDir;
+
+    let s = abs.to_str()?;
+    if s.is_empty()
+        || s.starts_with('-')
+        || s.starts_with("//")
+        || s.starts_with("/\\")
+        || s.starts_with('\\')
+        || s.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Resolve the active author identity for stamping `pushed_by`:
+/// 1. `FUNES_AUTHOR` environment variable (fails closed if set to an empty or invalid string).
+/// 2. `cfg.identity.author` in `$FUNES_HOME/config.toml`.
+/// 3. Hardened `git -C <cwd> config --get user.email` (falling back to
+///    `git config --global --get user.email` when `cwd` is absent or not a usable git directory);
+///    returns `Ok(Some(v))` if valid per [`validate_author`], else `Ok(None)`.
+pub fn resolve_author(cfg: &Config, cwd: Option<&Path>) -> Result<Option<String>> {
+    if let Some(raw_os) = std::env::var_os("FUNES_AUTHOR") {
+        let raw = raw_os
+            .into_string()
+            .map_err(|_| anyhow!("invalid FUNES_AUTHOR environment variable: must be valid ASCII handle or email"))?;
+        return validate_author(&raw)
+            .context("invalid FUNES_AUTHOR environment variable")
+            .map(Some);
+    }
+    if let Some(author) = &cfg.identity.author {
+        return validate_author(author)
+            .context("invalid `[identity].author` in config.toml")
+            .map(Some);
+    }
+    if let Some(dir) = cwd.and_then(safe_git_dir) {
+        if let Ok(out) = hardened_git()
+            .args(["-C", &dir, "config", "--get", "user.email"])
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                return Ok(validate_author(&text).ok());
+            }
+        }
+    }
+    if let Ok(out) = hardened_git()
+        .args(["config", "--global", "--get", "user.email"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            return Ok(validate_author(&text).ok());
+        }
+    }
+    Ok(None)
 }
 
 /// Optional `[gcs]` settings in `$FUNES_HOME/config.toml`.
@@ -250,6 +403,9 @@ impl Config {
 
     /// Validate all entries in `self`.
     pub fn validate(&self) -> Result<()> {
+        if let Some(author) = &self.identity.author {
+            validate_author(author).context("invalid `[identity].author`")?;
+        }
         for (name, target) in &self.remotes {
             if !is_alias_name(name) {
                 bail!(
@@ -444,6 +600,11 @@ pub const STARTER_TEMPLATE: &str = r#"# funes local configuration (~/.funes/conf
 #
 # By default, funes is 100% local (~/.funes/memory). Configure a remote below when you want to
 # sync across machines or share a memory with teammates.
+
+# [identity]
+# Optional author handle or email stamped as `pushed_by` when publishing to remote memories
+# (defaults to `FUNES_AUTHOR` or `git config user.email`):
+# author = "you@example.com"
 
 [remotes]
 # Named remote aliases so you can run `funes bind team`, `funes push team`, or `--memory team`:
@@ -711,6 +872,48 @@ mod tests {
             std::os::unix::fs::symlink(&target, dir.path().join(REPO_CONFIG_FILE)).unwrap();
             let err = RepoConfig::load_in(dir.path()).unwrap_err();
             assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn validate_author_accepts_handles_and_emails_and_rejects_unsafe_inputs() {
+        for (raw, expected) in [
+            ("alice@example.com", "alice@example.com"),
+            (
+                "  alice.smith+dev@sub.example-corp.io \n",
+                "alice.smith+dev@sub.example-corp.io",
+            ),
+            ("alice_123", "alice_123"),
+            ("Bob-Dev%2", "Bob-Dev%2"),
+            ("a", "a"),
+            ("a@b", "a@b"),
+        ] {
+            assert_eq!(validate_author(raw).unwrap(), expected, "{raw:?}");
+        }
+
+        let too_long_handle = format!("a{}", "b".repeat(64));
+        let too_long_domain = format!("alice@{}", "d".repeat(64));
+        for bad in [
+            "",
+            "   ",
+            "Alice <alice@example.com>",
+            "<alice@example.com>",
+            "alice@example.com bob@example.com",
+            "-alice@example.com",
+            ".alice@example.com",
+            "alice@",
+            "@example.com",
+            "alice@b@c",
+            "alice@exam_ple.com",
+            "a'b@example.com",
+            "a\"b@example.com",
+            "alice\x1b[2K@example.com",
+            "alice\u{202e}@example.com",
+            "alice,bob",
+            too_long_handle.as_str(),
+            too_long_domain.as_str(),
+        ] {
+            assert!(validate_author(bad).is_err(), "must reject {bad:?}");
         }
     }
 }

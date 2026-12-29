@@ -9,10 +9,16 @@ security scanners (`atif-scan`), and post-training pipelines.
 | I want to | Run |
 | --- | --- |
 | export a published (redacted) memory | `funes export ./trajectories --memory <user\|org>/funes-memory` |
+| export the current repo's remote memory | `funes export ./trajectories --current-repo` |
+| export sessions pushed by one teammate | `funes export ./trajectories --current-repo --author alice@example.com` |
 | export one harness's sessions | `funes export ./trajectories --memory <user\|org>/funes-memory --harness pi` |
 | export one repo or date window | `funes export ./trajectories --repo owner/name --since 2026-12-01` |
 | export specific sessions | `funes export ./trajectories --sessions <id> --sessions <id>` |
 | export the local memory (unredacted) | `funes export ./trajectories` |
+
+When exporting from a published remote pushed with `funes 1.19.0+`, each trajectory's `extra`
+object carries `"pushed_by"` (comma-joined in `seq` order when multiple teammates pushed turns to
+that session). Local unpushed exports omit `extra.pushed_by`.
 
 ## Redaction and `--memory`
 

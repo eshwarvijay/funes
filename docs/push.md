@@ -31,6 +31,21 @@ you wrote yourself is never touched.
 | `--repo <owner/name>` | Publish only embedded chunks whose checkout resolved to this repository. When `MEMORY` is omitted, resolves the target from `[repo_remotes]` in `~/.funes/config.toml`. |
 | `--current-repo` | Resolve `--repo` (and target from `[repo_remotes]` when `MEMORY` is omitted) from the current directory's git `origin` remote. |
 | `--all-repos` | Explicitly publish chunks across every local repository even when `[repo_remotes]` is configured. |
+| `--allow-anonymous` | Allow publishing to a repository-scoped remote even when no author identity (`FUNES_AUTHOR`, `[identity].author`, or `git config user.email`) can be resolved. |
+
+### Author attribution (`pushed_by`)
+
+Every push stamps outgoing remote chunks with a `pushed_by` facet (leaving your local
+`~/.funes/memory` untouched), resolved in order:
+
+1. `FUNES_AUTHOR` environment variable (fails closed if set to an empty or invalid value).
+2. `[identity].author` in `~/.funes/config.toml` (`funes config set-author alice@example.com`).
+3. `git config --get user.email` (from the current checkout, falling back to `--global`).
+
+Repository-scoped pushes (`--repo`, `--current-repo`, or a remote mapped in `[repo_remotes]`) fail
+closed if no valid ASCII handle or email can be resolved, unless `--allow-anonymous` is passed.
+Teammates can filter pushed sessions and passages by `--author <substr>` on `funes sessions`,
+`funes recall`, and `funes export`, or inspect per-session authors with `funes sessions --show-author`.
 
 Once 500 pushed rows sit unindexed on the remote, a push also compacts it: it merges the small
 fragments, adds those rows to the search indexes, and deletes the old versions.

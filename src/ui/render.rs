@@ -252,13 +252,33 @@ fn one_line(s: &str, max: usize) -> String {
     }
 }
 
+/// Strip terminal control, whitespace, and Unicode BiDi/format characters from a session's
+/// `pushed_by` value for `--show-author` rendering, returning `"-"` when unset or empty.
+fn sanitize_author_display(raw: &str) -> String {
+    let cleaned: Vec<String> = raw
+        .split(',')
+        .map(|part| {
+            part.chars()
+                .filter(|&c| !c.is_whitespace() && !crate::commands::recall::is_terminal_unsafe(c))
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        "-".to_string()
+    } else {
+        cleaned.join(",")
+    }
+}
+
 /// The agent `sessions` format: a row per session, oldest first, each carrying the prompt it opened
 /// with on an indented second line, closed by the total. A row is the session's span, first stamp
-/// to last indexed turn, then harness, origin, turn count and id. The id is printed whole — it is the
+/// to last indexed turn, then harness, origin, turn count and id (followed by `author=<val_or_->`
+/// only when `show_author` is true). The id is printed whole — it is the
 /// payload here, not a pointer into a hint line. `total` is every session the filter matched and
 /// `offset` where this page started, so the trailer can name the offset that continues.
 /// Byte-stable.
-pub fn sessions_agent(note: &str, sessions: &[Session], total: usize, offset: usize) -> String {
+pub fn sessions_agent(note: &str, sessions: &[Session], total: usize, offset: usize, show_author: bool) -> String {
     let mut out = note.to_string();
     // `offset` walks back from the recent end, so a budget cut has to keep that same end of the page:
     // take the newest rows that fit, then print them back in reading order.
@@ -266,16 +286,30 @@ pub fn sessions_agent(note: &str, sessions: &[Session], total: usize, offset: us
     let mut rows = Vec::new();
     for s in sessions.iter().rev() {
         let mut row = String::new();
-        let _ = writeln!(
-            row,
-            "[{} → {}] {} {} {} turns {}",
-            s.ts,
-            s.last_ts,
-            s.harness,
-            s.origin(),
-            s.turns,
-            s.session_id
-        );
+        if show_author {
+            let _ = writeln!(
+                row,
+                "[{} → {}] {} {} {} turns {} author={}",
+                s.ts,
+                s.last_ts,
+                s.harness,
+                s.origin(),
+                s.turns,
+                s.session_id,
+                sanitize_author_display(&s.pushed_by)
+            );
+        } else {
+            let _ = writeln!(
+                row,
+                "[{} → {}] {} {} {} turns {}",
+                s.ts,
+                s.last_ts,
+                s.harness,
+                s.origin(),
+                s.turns,
+                s.session_id
+            );
+        }
         if !s.first_prompt.is_empty() {
             let _ = writeln!(row, "  {}", one_line(&s.first_prompt, PROMPT_CHARS));
         }
@@ -367,6 +401,7 @@ mod tests {
             ts: ts.to_string(),
             block_type: block_type.to_string(),
             harness: "claude_code".to_string(),
+            pushed_by: String::new(),
             exchange: vec![],
             memory: "hf://datasets/acme/kb".to_string(),
             fused: 0.0,
@@ -714,6 +749,7 @@ mod tests {
             workdir: "/home/u/funes".to_string(),
             harness: "codex".to_string(),
             repo: format!("owner/{}", "r".repeat(100)),
+            pushed_by: String::new(),
             turns: 1,
             first_prompt: "x".repeat(PROMPT_CHARS * 2),
         }
@@ -734,16 +770,65 @@ mod tests {
             &sessions[end.saturating_sub(200)..end]
         };
 
-        let first = listed_session_ids(&sessions_agent("", page(0), sessions.len(), 0));
+        let first = listed_session_ids(&sessions_agent("", page(0), sessions.len(), 0, false));
         assert!(first.len() < page(0).len(), "the fixture must cross the byte budget");
         assert_eq!(first.last(), Some(&249), "a cut must retain the newest session");
 
-        let second = listed_session_ids(&sessions_agent("", page(first.len()), sessions.len(), first.len()));
+        let second = listed_session_ids(&sessions_agent(
+            "",
+            page(first.len()),
+            sessions.len(),
+            first.len(),
+            false,
+        ));
         assert!(
             first.iter().all(|id| !second.contains(id)),
             "successive pages must not overlap: {first:?} then {second:?}"
         );
         assert_eq!(second.last().map(|id| id + 1), first.first().copied());
+    }
+
+    #[test]
+    fn sessions_agent_default_is_byte_identical_and_show_author_sanitizes_control_and_bidi() {
+        let s1 = Session {
+            session_id: "sess-1".to_string(),
+            ts: "2026-06-19T01:00:00Z".to_string(),
+            last_ts: "2026-06-19T01:05:00Z".to_string(),
+            workdir: "-work".to_string(),
+            harness: "claude".to_string(),
+            repo: "acme/service-a".to_string(),
+            pushed_by: "alice@example.com\x1b[2K\u{202e},bob@example.com".to_string(),
+            turns: 4,
+            first_prompt: "fix auth middleware".to_string(),
+        };
+        let s2 = Session {
+            session_id: "sess-2".to_string(),
+            ts: "2026-06-19T02:00:00Z".to_string(),
+            last_ts: "2026-06-19T02:01:00Z".to_string(),
+            workdir: "-work".to_string(),
+            harness: "pi".to_string(),
+            repo: "acme/service-a".to_string(),
+            pushed_by: String::new(),
+            turns: 2,
+            first_prompt: String::new(),
+        };
+        let list = [s1, s2];
+        assert_eq!(
+            sessions_agent("", &list, 2, 0, false),
+            "[2026-06-19T01:00:00Z → 2026-06-19T01:05:00Z] claude acme/service-a 4 turns sess-1\n\
+             \x20 fix auth middleware\n\
+             [2026-06-19T02:00:00Z → 2026-06-19T02:01:00Z] pi acme/service-a 2 turns sess-2\n\
+             ---\n\
+             2 sessions\n"
+        );
+        assert_eq!(
+            sessions_agent("", &list, 2, 0, true),
+            "[2026-06-19T01:00:00Z → 2026-06-19T01:05:00Z] claude acme/service-a 4 turns sess-1 author=alice@example.com[2K,bob@example.com\n\
+             \x20 fix auth middleware\n\
+             [2026-06-19T02:00:00Z → 2026-06-19T02:01:00Z] pi acme/service-a 2 turns sess-2 author=-\n\
+             ---\n\
+             2 sessions\n"
+        );
     }
 
     #[test]

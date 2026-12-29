@@ -168,6 +168,8 @@ pub struct PushScope {
     pub all_repos: bool,
     /// Restrict candidate chunks to these session ids.
     pub sessions: Vec<String>,
+    /// Allow publishing to a repository-scoped remote even when no author identity is configured.
+    pub allow_anonymous: bool,
 }
 
 /// How a push handles a target that holds none of the chunks it would publish.
@@ -458,6 +460,9 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
     // `Err`. A host whose first index isn't built yet has nothing to publish — that is not a failure.
     // A local memory with no rows still has a model, which a remote with no dataset takes, so the
     // next host to bind it embeds with the same.
+    let cwd = std::env::current_dir().ok();
+    let author = crate::config::resolve_author(&cfg, cwd.as_deref())?;
+
     let local = match Memory::local().state().await? {
         MemoryState::Ready(ds) => Some(ds),
         MemoryState::Empty if remote.is_none() => Memory::local().dataset().await?,
@@ -526,6 +531,16 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         return Ok(format!("{}: already up to date ({} chunks)\n", target.label(), remote_ids.len()).into());
     }
 
+    let is_repo_scoped = repo_filter.is_some() || cfg.repo_for_remote(&uri).is_some();
+    if !to_push.is_empty() && is_repo_scoped && !scope.allow_anonymous && author.is_none() {
+        bail!(
+            "cannot resolve author identity for repository-scoped push to {} — set `FUNES_AUTHOR`, \
+             run `funes config set-author <email>`, configure `git config user.email`, or pass \
+             `--allow-anonymous`",
+            target.label()
+        );
+    }
+
     // 2. The write handle. Resolved before the confirmation, so a bad URI or a missing token fails
     // before we prompt for one.
     let w = remote::writable(&uri)?;
@@ -587,6 +602,7 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
             blocked: true,
         });
     }
+    let batches = dataset::stamp_pushed_by(model, batches, author.as_deref())?;
     let pushed_ids = dataset::ids_in(&batches);
 
     // The dataset card rides the data commit on HF Hub repos (root stores only). GCS buckets do

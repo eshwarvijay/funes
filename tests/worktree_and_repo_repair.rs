@@ -641,6 +641,7 @@ async fn repair_repos_handles_fork_origin_plus_upstream_split_turn_and_deleted_b
         model: None,
         is_error: None,
         cwd: cwd.map(str::to_string),
+        pushed_by: None,
     };
 
     let git_deleted_wt = format!(
@@ -785,6 +786,7 @@ async fn repair_repos_handles_fork_origin_plus_upstream_split_turn_and_deleted_b
                 s(&|c| c.model.as_deref()),
                 null_bools,
                 s(&|c| c.cwd.as_deref()),
+                s(&|c| c.pushed_by.as_deref()),
             ],
         )
         .unwrap();

@@ -315,6 +315,18 @@ pub fn has_word(column: &str, word: &str) -> String {
     format!("concat(' ', {column}, ' ') LIKE {}", quoted(&format!("% {literal} %")))
 }
 
+/// Case-insensitive substring filter clause `lower(column) LIKE '%<escaped_lower>%' ESCAPE '\'`,
+/// escaping `\`, `%`, `_`, and single quotes so every character in `needle` matches literally.
+pub fn contains_ci(column: &str, needle: &str) -> String {
+    debug_assert!(!needle.is_empty(), "contains_ci needle must be non-empty");
+    let escaped = needle
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("lower({column}) LIKE {} ESCAPE '\\'", quoted(&format!("%{escaped}%")))
+}
+
 // ---- columns ----------------------------------------------------------------------------------
 //
 // A column a batch lacks reads as all-null: a memory from before a column existed reads like one
@@ -580,6 +592,7 @@ pub fn chunks(batches: &[RecordBatch]) -> Vec<Chunk> {
             tool_use_id,
             model,
             cwd,
+            pushed_by,
         ) = (
             s("id"),
             s("text"),
@@ -597,6 +610,7 @@ pub fn chunks(batches: &[RecordBatch]) -> Vec<Chunk> {
             s("tool_use_id"),
             s("model"),
             s("cwd"),
+            s("pushed_by"),
         );
         let (seq, block_idx, split_idx) = (n("seq"), n("block_idx"), n("split_idx"));
         let is_error = bools(b, "is_error");
@@ -622,6 +636,7 @@ pub fn chunks(batches: &[RecordBatch]) -> Vec<Chunk> {
                 model: model.opt(i).map(str::to_string),
                 is_error: is_error.opt(i),
                 cwd: cwd.opt(i).map(str::to_string),
+                pushed_by: pushed_by.opt(i).map(str::to_string),
             });
         }
     }
@@ -721,6 +736,28 @@ pub(crate) fn restamped(schema: &Arc<Schema>, batches: Vec<RecordBatch>) -> Resu
 pub fn keep_rows(batch: &RecordBatch, keep: impl Fn(usize) -> bool) -> Result<RecordBatch> {
     let mask: BooleanArray = (0..batch.num_rows()).map(keep).collect();
     filter_record_batch(batch, &mask).context("filtering rows")
+}
+
+/// Re-stamp `batches` onto `schema(model)` and set every row's `"pushed_by"` column to
+/// `pushed_by` (`Some(author)` or `None`).
+pub fn stamp_pushed_by(
+    model: EmbeddingModel,
+    batches: Vec<RecordBatch>,
+    pushed_by: Option<&str>,
+) -> Result<Vec<RecordBatch>> {
+    let schema = schema(model);
+    let restamped = restamped(&schema, batches)?;
+    let col_idx = schema.index_of("pushed_by").context("schema missing pushed_by")?;
+    restamped
+        .into_iter()
+        .map(|b| {
+            let n = b.num_rows();
+            let mut cols = b.columns().to_vec();
+            let arr: StringArray = (0..n).map(|_| pushed_by).collect();
+            cols[col_idx] = Arc::new(arr);
+            RecordBatch::try_new(schema.clone(), cols).context("stamping pushed_by")
+        })
+        .collect()
 }
 
 /// What a version cleanup freed.
@@ -1153,6 +1190,7 @@ pub(crate) fn schema(model: EmbeddingModel) -> Arc<Schema> {
             utf8("model"),
             Field::new("is_error", DataType::Boolean, true),
             utf8("cwd"),
+            utf8("pushed_by"),
         ],
         HashMap::from([("embedding_model".to_string(), model.id().to_string())]),
     ))
@@ -1198,6 +1236,7 @@ pub(crate) fn build_batch(
             Arc::new(s(&|c| c.model.clone())),
             Arc::new(b(&|c| c.is_error)),
             Arc::new(s(&|c| c.cwd.clone())),
+            Arc::new(s(&|c| c.pushed_by.clone())),
         ],
     )?)
 }
@@ -2569,7 +2608,65 @@ mod tests {
                 "model",
                 "is_error",
                 "cwd",
+                "pushed_by",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_pushed_by_and_contains_ci_escape_wildcards_across_scan_nearest_and_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = table_uri(dir.path());
+        let t = turns(0, 4);
+        let all_chunks = chunk::chunks_from_turns(&t, true);
+        let vecs = vectors(all_chunks.len());
+        let b0 = build_batch(model::ENGLISH, &all_chunks[0..1], Some(&vecs[0..1])).unwrap();
+        let b1 = build_batch(model::ENGLISH, &all_chunks[1..2], Some(&vecs[1..2])).unwrap();
+        let b2 = build_batch(model::ENGLISH, &all_chunks[2..3], Some(&vecs[2..3])).unwrap();
+        let b3 = build_batch(model::ENGLISH, &all_chunks[3..4], Some(&vecs[3..4])).unwrap();
+
+        let b0 = stamp_pushed_by(model::ENGLISH, vec![b0], Some("Alice_1%2@Example.com"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let b1 = stamp_pushed_by(model::ENGLISH, vec![b1], Some("AliceX1992@example.com"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let b2 = stamp_pushed_by(model::ENGLISH, vec![b2], Some("o'brien\\team@example.com"))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let b3 = stamp_pushed_by(model::ENGLISH, vec![b3], None).unwrap().pop().unwrap();
+
+        let mut ds = create(&uri, b0).await.unwrap();
+        append(&mut ds, b1).await.unwrap();
+        append(&mut ds, b2).await.unwrap();
+        append(&mut ds, b3).await.unwrap();
+        build_indexes(&mut ds, |_| {}).await.unwrap();
+
+        // Case-insensitive literal match on `_` and `%`: MUST match row 0 ONLY, never row 1!
+        let pred = contains_ci("pushed_by", "ALICE_1%2@EXAMPLE");
+        assert_eq!(
+            ids(&ds, Some(&pred)).await.unwrap(),
+            HashSet::from([all_chunks[0].id.clone()])
+        );
+
+        let near = nearest(&ds, &vecs[0], 10, Some(&pred), &["id", "pushed_by"])
+            .await
+            .unwrap();
+        assert_eq!(ids_in(&near), HashSet::from([all_chunks[0].id.clone()]));
+
+        let fts = full_text(&ds, "transcripts", 10, Some(&pred), &["id", "pushed_by"])
+            .await
+            .unwrap();
+        assert_eq!(ids_in(&fts), HashSet::from([all_chunks[0].id.clone()]));
+
+        // Single-quote and backslash literal match: MUST match row 2 ONLY.
+        let pred_quote = contains_ci("pushed_by", "O'BRIEN\\TEAM");
+        assert_eq!(
+            ids(&ds, Some(&pred_quote)).await.unwrap(),
+            HashSet::from([all_chunks[2].id.clone()])
         );
     }
 

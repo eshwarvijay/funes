@@ -61,6 +61,11 @@ pub fn show() -> Result<String> {
         }
     }
 
+    if let Some(author) = &cfg.identity.author {
+        let _ = writeln!(out, "\n[identity]");
+        let _ = writeln!(out, "  author: {author}");
+    }
+
     let _ = writeln!(out, "\n[gcs]");
     let _ = writeln!(out, "  cache: {}", cfg.gcs.cache_enabled());
     if let Some(sa) = &cfg.gcs.service_account_path {
@@ -144,6 +149,41 @@ pub fn set_remote(name: &str, uri: &str) -> Result<String> {
     cfg.save()?;
     let verb = if prev.is_some() { "updated" } else { "added" };
     Ok(format!("{verb} remote {name} = {validated}\n"))
+}
+
+/// Set `[identity].author` in `$FUNES_HOME/config.toml`.
+pub fn set_author(author: &str) -> Result<String> {
+    let validated = config::validate_author(author)?;
+    let mut cfg = Config::load()?;
+    let prev = cfg.identity.author.replace(validated.clone());
+    cfg.save()?;
+    let verb = if prev.is_some() { "updated" } else { "set" };
+    Ok(format!("{verb} author = {validated}\n"))
+}
+
+/// Print the effective resolved author (`FUNES_AUTHOR`, `[identity].author`, or `git config user.email`).
+pub fn get_author() -> Result<String> {
+    let cfg = Config::load()?;
+    let cwd = std::env::current_dir().ok();
+    match config::resolve_author(&cfg, cwd.as_deref())? {
+        Some(author) => Ok(format!("{author}\n")),
+        None => bail!(
+            "no author identity configured — run `funes config set-author <email>`, set `FUNES_AUTHOR`, \
+             or configure `git config user.email`"
+        ),
+    }
+}
+
+/// Clear `[identity].author` from `$FUNES_HOME/config.toml`.
+pub fn clear_author() -> Result<String> {
+    let mut cfg = Config::load()?;
+    match cfg.identity.author.take() {
+        Some(removed) => {
+            cfg.save()?;
+            Ok(format!("cleared author ({removed})\n"))
+        }
+        None => Ok("author already unset\n".to_string()),
+    }
 }
 
 /// Remove a named remote alias from `$FUNES_HOME/config.toml`.

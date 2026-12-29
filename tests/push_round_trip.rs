@@ -213,6 +213,8 @@ async fn push_round_trip_create_append_recall() {
     // whole; read as it stands, the remote shows its shorter copy.
     let all_sessions = || recall::SessionFilter {
         repo: None,
+        author: None,
+        show_author: false,
         since: None,
         until: None,
         limit: None,

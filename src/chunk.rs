@@ -69,6 +69,8 @@ pub struct Chunk {
     pub is_error: Option<bool>,
     /// The turn's `cwd` as given, where `workdir` is its munged facet.
     pub cwd: Option<String>,
+    /// Author handle or email stamped onto the chunk when pushed to a remote memory.
+    pub pushed_by: Option<String>,
 }
 
 /// A missing tool name renders as the literal "None".
@@ -329,6 +331,7 @@ pub fn chunks_from_turns(turns: &[Turn], include_thinking: bool) -> Vec<Chunk> {
                     model: turn.model.clone(),
                     is_error: block.is_error,
                     cwd: turn.cwd.clone(),
+                    pushed_by: None,
                 });
             }
         }
@@ -571,9 +574,17 @@ mod tests {
         t.model = Some("Qwen/Qwen3.8-27B".into());
         t.cwd = Some("/home/me/llama.cpp".into());
         let fresh = chunks_from_turns(std::slice::from_ref(&t), true);
+        let mut templ = fresh[0].clone();
+        templ.pushed_by = Some("alice@example.com".into());
         let rendered = render("tool_result", &long, &Some("bash".into()));
-        let re = resplit(&fresh[0], &rendered, Some("bash".into()));
+        let re = resplit(&templ, &rendered, Some("bash".into()));
         assert!(re.len() > 1);
+        for c in &fresh {
+            assert_eq!(c.pushed_by, None);
+        }
+        for c in &re {
+            assert_eq!(c.pushed_by.as_deref(), Some("alice@example.com"));
+        }
         for c in fresh.iter().chain(&re) {
             assert_eq!(c.tool_use_id.as_deref(), Some("call_9"));
             assert_eq!(c.model.as_deref(), Some("Qwen/Qwen3.8-27B"));

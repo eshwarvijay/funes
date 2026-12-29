@@ -50,6 +50,7 @@ impl SkipReason {
 }
 
 /// Result of converting one session's turns to ATIF.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Exported(Trajectory),
@@ -78,6 +79,8 @@ pub struct TrajectoryExtra {
     pub source_ref: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_by: Option<String>,
     pub adapter: &'static str,
     pub orphan_results: usize,
 }
@@ -122,6 +125,28 @@ pub struct ObservationResult {
 #[derive(Debug, PartialEq, Serialize)]
 pub struct ResultExtra {
     pub is_error: bool,
+}
+
+/// Fold distinct non-empty `pushed_by` values across one session's `chunks` in `seq` order,
+/// comma-joined (`None` when unpushed or anonymous).
+pub fn pushed_by_from_chunks(chunks: &[Chunk]) -> Option<String> {
+    let mut by_author: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    for c in chunks {
+        if let Some(author) = c.pushed_by.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match by_author.get_mut(author) {
+                Some(first) => *first = (*first).min(c.seq),
+                None => {
+                    by_author.insert(author, c.seq);
+                }
+            }
+        }
+    }
+    if by_author.is_empty() {
+        return None;
+    }
+    let mut ordered: Vec<(i64, &str)> = by_author.into_iter().map(|(a, seq)| (seq, a)).collect();
+    ordered.sort_unstable();
+    Some(ordered.into_iter().map(|(_, a)| a).collect::<Vec<_>>().join(","))
 }
 
 /// Reassemble one session's `chunks` into ordered [`Turn`]s and return `(harness, turns)`.
@@ -311,6 +336,7 @@ pub fn build_trajectory(session_id: &str, harness: &str, source_ref: String, tur
         extra: TrajectoryExtra {
             source_ref,
             cwd,
+            pushed_by: None,
             adapter: "funes",
             orphan_results,
         },

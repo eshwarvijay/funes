@@ -15,7 +15,7 @@ is in it, and [`funes get`](recall.md#reading-turns-with-get) reads the turns th
 ## Listing sessions
 
 ```bash
-funes sessions [--repo <owner/name>] [--since <date>] [--until <date>] [--limit <n>] [--offset <n>] [--memory <label>]
+funes sessions [--repo <owner/name>] [--author <substr>] [--show-author] [--since <date>] [--until <date>] [--limit <n>] [--offset <n>] [--memory <label> | --current-repo]
 ```
 
 `sessions` lists what a memory holds, oldest first: its span (the first turn's timestamp to the
@@ -27,9 +27,12 @@ reading any of it.
 | flag | default | effect |
 |---|---|---|
 | `--repo` | — | keep sessions whose checkout resolved to this `owner/name` |
+| `--author` | — | keep sessions pushed by an author matching this case-insensitive substring (requires a memory pushed with `funes 1.19.0+`) |
+| `--show-author` | off | append `author=<pushed_by_or_->` (comma-joined in `seq` order when multiple teammates pushed turns to the same session) |
 | `--since` / `--until` | — | keep sessions that started on or after / on or before a `YYYY-MM-DD` |
 | `--limit` | 50 | rows to list, keeping the most recent; capped at 200 |
 | `--offset` | 0 | skip this many of the most recent matches, to walk back in time |
+| `--current-repo` | off | read the remote mapped in `[repo_remotes]` for the current git checkout's `origin` |
 
 The trailer states the full match count and, when rows are elided, the offset that continues, so a
 listing never drops a session silently. A limit of 0 is an error rather than an empty reply.

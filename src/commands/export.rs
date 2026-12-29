@@ -20,6 +20,7 @@ const BATCH_SESSIONS: usize = 64;
 pub struct ExportFilter {
     pub harness: Option<String>,
     pub repo: Option<String>,
+    pub author: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
     pub sessions: Vec<String>,
@@ -29,6 +30,9 @@ impl ExportFilter {
     fn check(&self) -> Result<()> {
         if let Some(repo) = &self.repo {
             recall::parse_repo(repo)?;
+        }
+        if let Some(author) = &self.author {
+            recall::parse_author_filter(author)?;
         }
         self.days().check()
     }
@@ -52,6 +56,11 @@ impl ExportFilter {
                 return false;
             }
         }
+        if let Some(author) = &self.author {
+            if !recall::matches_author(&session.pushed_by, author) {
+                return false;
+            }
+        }
         self.days().holds(&session.ts)
     }
 }
@@ -61,6 +70,17 @@ impl ExportFilter {
 pub async fn run(dir: &Path, memory: Memory, filter: ExportFilter) -> Result<String> {
     filter.check()?;
     let pool = SessionPool::open_strict(&memory).await?;
+    if filter.author.is_some() {
+        if !dataset::has_column(&pool.ds, "pushed_by") {
+            bail!("{}", recall::MISSING_PUSHED_BY_ERR);
+        }
+        if memory.is_default_local() && pool.sessions.iter().all(|s| s.pushed_by.is_empty()) {
+            bail!(
+                "local memory carries no `pushed_by` metadata (`pushed_by` is stamped when pushing to a remote) — \
+                 pass `--current-repo` or `--memory <REMOTE>` to export by `--author`"
+            );
+        }
+    }
 
     if !filter.sessions.is_empty() {
         let known: HashSet<&str> = pool.sessions.iter().map(|s| s.session_id.as_str()).collect();
@@ -105,10 +125,12 @@ pub async fn run(dir: &Path, memory: Memory, filter: ExportFilter) -> Result<Str
         }
         for &session_id in batch_ids {
             let session_chunks = by_session.remove(session_id).unwrap_or_default();
+            let pushed_by = atif::pushed_by_from_chunks(&session_chunks);
             let (harness, turns) = atif::turns_from_chunks(&session_chunks);
             let source_ref = format!("{}:{session_id}", pool.source);
             match atif::build_trajectory(session_id, &harness, source_ref, &turns) {
-                atif::Outcome::Exported(trajectory) => {
+                atif::Outcome::Exported(mut trajectory) => {
+                    trajectory.extra.pushed_by = pushed_by;
                     orphan_results += trajectory.extra.orphan_results;
                     let dest = dir.join(filename(session_id));
                     write_trajectory(dir, &dest, &trajectory)?;

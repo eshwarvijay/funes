@@ -27,9 +27,23 @@ benchmarks, and tests because it leaves the normal local memory untouched.
 | `index-coverage.json` | The last sweep's small coverage snapshot used by `funes status`. |
 | `pushed/` | Per-remote receipts used to report this host's pending push coverage. |
 | `bound` | The memory this host is bound to, as typed to `funes bind`; absent when the host is local. |
-| `config.toml` | Optional local configuration (`0600` on Unix): `[remotes]` aliases, `[repo_remotes]` per-repository targets, and `[gcs]` transport overrides (managed with `funes config`). |
+| `config.toml` | Optional local configuration (`0600` on Unix): `[identity]` author handle/email, `[remotes]` aliases, `[repo_remotes]` per-repository targets, and `[gcs]` transport overrides (managed with `funes config`). |
 | `repo-map.json` | Durable local worktree lease map (`0600` on Unix, guarded by `repo-map.lock`): maps checkout and linked-worktree paths to their authoritative `origin` repository so transcripts drained after worktree removal still attribute cleanly. |
 | `cache/gcs/` | Local whole-file read-through cache for immutable Lance files fetched from `gs://` remotes. |
+
+### Author identity (`[identity].author` and `FUNES_AUTHOR`)
+
+Remote pushes (`funes push`) stamp outgoing chunks with `pushed_by`, resolved from `FUNES_AUTHOR`,
+then `[identity].author` in `~/.funes/config.toml`, then `git config --get user.email`:
+
+```bash
+funes config set-author alice@example.com
+funes config get-author
+funes config clear-author
+```
+
+Values must be a valid ASCII handle or email (`alice` or `alice@example.com`, `1..=128` chars, no
+spaces or `"Name <email>"` display wrappers).
 
 ### Ephemeral worktrees and repository attribution repair
 
@@ -130,6 +144,7 @@ file-grained cache design and cold-versus-warm behavior.
 | Variable | Effect |
 | --- | --- |
 | `FUNES_HOME` | Local memory and funes state directory; default `~/.funes`. |
+| `FUNES_AUTHOR` | Explicit author handle or email (`alice@example.com`) stamped as `pushed_by` on `funes push`, overriding `[identity].author` and `git config user.email`. Fails closed if set to an empty or invalid value. |
 | `FUNES_BIN` | Binary path recorded in supported MCP registrations and used by the pi bridge. Hook workers instead find `funes` on `PATH` or in common install directories. |
 | `FUNES_MEMORY` | Per-run memory override understood by the pi extension; otherwise its copy of the host's binding is used. |
 | `FUNES_INTEGRATIONS` | Directory `funes add` installs an agent integration from, instead of the published one. funes can't vouch for those files, so it asks you to confirm before running them — once, until they change. |

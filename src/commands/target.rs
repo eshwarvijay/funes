@@ -155,9 +155,30 @@ impl Target {
             anyhow::Ok(Some((local, owed)))
         });
         let mut pool = pool?;
-        let Some((local, owed)) = owed? else {
+        let Some((mut local, owed)) = owed? else {
             return Ok(vec![pool]);
         };
+        let remote_authors: std::collections::HashMap<String, String> = pool
+            .sessions
+            .iter()
+            .filter(|s| owed.contains(&s.session_id) && !s.pushed_by.is_empty())
+            .map(|s| (s.session_id.clone(), s.pushed_by.clone()))
+            .collect();
+        for s in &mut local.sessions {
+            if let Some(remote_pb) = remote_authors.get(&s.session_id) {
+                if s.pushed_by.is_empty() {
+                    s.pushed_by = remote_pb.clone();
+                } else {
+                    let mut merged: Vec<&str> = remote_pb.split(',').filter(|a| !a.is_empty()).collect();
+                    for a in s.pushed_by.split(',').filter(|a| !a.is_empty()) {
+                        if !merged.contains(&a) {
+                            merged.push(a);
+                        }
+                    }
+                    s.pushed_by = merged.join(",");
+                }
+            }
+        }
         pool.retain(|s| !owed.contains(&s.session_id));
         Ok(vec![pool, local])
     }
@@ -188,6 +209,11 @@ impl Target {
 /// pushed there. The hits hint no memory, as a call naming none does; [`Target::candidates`] sets
 /// the hint of every pool it ranks.
 pub async fn unpushed(search: &Search, uri: &str) -> Result<Option<Candidates>> {
+    // Local unpushed rows carry no `pushed_by`, so an `--author` search matches none of them and
+    // must not fail if this host's local memory predates the `pushed_by` column.
+    if search.requires_pushed_by() {
+        return Ok(None);
+    }
     let Some(pushed) = receipt::load(uri) else {
         return Ok(None);
     };

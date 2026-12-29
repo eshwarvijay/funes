@@ -159,6 +159,8 @@ async fn a_tracker_thread_indexes_and_lists_without_agent_roles() {
 
     let filter = SessionFilter {
         repo: None,
+        author: None,
+        show_author: false,
         since: None,
         until: None,
         limit: None,

@@ -1896,6 +1896,7 @@ mod tests {
                     model: None,
                     is_error: None,
                     cwd: None,
+                    pushed_by: None,
                 })
             })
             .collect();

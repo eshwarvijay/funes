@@ -9,7 +9,7 @@
 
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -892,7 +892,8 @@ fn per_repo_first_publish_isolation_cross_repo_guard_and_update_protection() {
     let uri_a = "gs://team-bucket/service-a";
     let env_emu = [("STORAGE_EMULATOR_HOST", base_url.as_str())];
 
-    // Configure alias + [repo_remotes], and verify rm-remote refuses while referenced.
+    // Configure alias + [repo_remotes] + author identity, and verify rm-remote refuses while referenced.
+    support::assert_success(&funes_cmd(&home, &["config", "set-author", "alice@example.com"], &[]));
     support::assert_success(&funes_cmd(&home, &["config", "set-remote", "svc-a", uri_a], &[]));
     support::assert_success(&funes_cmd(
         &home,
@@ -1135,7 +1136,11 @@ fn repo_funes_toml_tofu_trust_and_local_override() {
     fs::create_dir_all(&turns).unwrap();
 
     let init_repo = |dir: &std::path::Path, remote_url: &str| {
-        for args in [&["init", "-q"][..], &["remote", "add", "origin", remote_url][..]] {
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", remote_url][..],
+            &["config", "user.email", "bob@example.com"][..],
+        ] {
             let st = Command::new("git")
                 .args(["-C", dir.to_str().unwrap()])
                 .args(args)
@@ -1325,5 +1330,695 @@ fn repo_funes_toml_tofu_trust_and_local_override() {
         emu.keys().iter().any(|k| k.starts_with("widget-a-staging/")),
         "local override must route push to widget-a-staging/: {:?}",
         emu.keys()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pushed_by_identity_precedence_multi_author_bound_overlay_and_21col_gcs_evolution() {
+    let emu = FakeGcs::start("team-bucket");
+    let base_url = format!("http://{}", emu.addr);
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_os_home = tmp.path().join("os-home");
+    let empty_global_git = tmp.path().join("empty.gitconfig");
+    fs::create_dir_all(&fake_os_home).unwrap();
+    fs::write(&empty_global_git, "").unwrap();
+
+    let scanner = clean_test_scanner(tmp.path());
+    let scanner_str = scanner.to_str().unwrap();
+
+    let repo_dir = tmp.path().join("repo-a");
+    fs::create_dir_all(&repo_dir).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["remote", "add", "origin", "https://github.com/acme/service-a.git"][..],
+    ] {
+        assert!(Command::new("git")
+            .args(["-C", repo_dir.to_str().unwrap()])
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let run_hermetic = |funes_home: &Path, cwd: &Path, git_global: &Path, args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut envs = vec![
+            ("HOME", fake_os_home.to_str().unwrap()),
+            ("USERPROFILE", fake_os_home.to_str().unwrap()),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", git_global.to_str().unwrap()),
+            ("STORAGE_EMULATOR_HOST", base_url.as_str()),
+            ("FUNES_TRUFFLEHOG", scanner_str),
+        ];
+        envs.extend_from_slice(extra_env);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_funes"));
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("FUNES_HOME", funes_home)
+            .env("HF_HOME", support::hf_home())
+            .env("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+            .env("FUNES_NO_TELEMETRY", "1")
+            .env_remove("FUNES_AUTHOR")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("GOOGLE_APPLICATION_CREDENTIALS")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    };
+
+    let alice_home = tmp.path().join("alice-funes");
+    let uri = "gs://team-bucket/service-a";
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["config", "set-repo", "acme/service-a", uri],
+        &[],
+    ));
+
+    // Seed session `shared-s1` (turns 0 and 1) on Alice's host.
+    let alice_turns = tmp.path().join("alice-turns");
+    fs::create_dir_all(&alice_turns).unwrap();
+    fs::write(
+        alice_turns.join("s1.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"shared-s1\",\"cwd\":{},\"turn_uuid\":\"t0\",\"seq\":0,\"ts\":\"2026-12-28T10:00:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"handover architecture token alpha\"}}]}}\n\
+             {{\"format\":1,\"session_id\":\"shared-s1\",\"cwd\":{},\"turn_uuid\":\"t1\",\"seq\":1,\"ts\":\"2026-12-28T10:01:00Z\",\"role\":\"assistant\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"implemented stage one checkpoint\"}}]}}\n",
+            serde_json::to_string(repo_dir.to_str().unwrap()).unwrap(),
+            serde_json::to_string(repo_dir.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["index", alice_turns.to_str().unwrap(), "--yes"],
+        &[],
+    ));
+
+    // 1. With no FUNES_AUTHOR, no [identity].author, and no git user.email, `config get-author` and
+    //    repo-scoped `push --current-repo` MUST fail closed with actionable guidance!
+    let get_missing = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["config", "get-author"],
+        &[],
+    );
+    assert!(!get_missing.status.success());
+
+    let push_no_author = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["push", "--current-repo", "--yes"],
+        &[],
+    );
+    assert!(
+        !push_no_author.status.success(),
+        "repo push without author must fail closed"
+    );
+    let no_author_err = String::from_utf8_lossy(&push_no_author.stderr);
+    for expected in [
+        "FUNES_AUTHOR",
+        "funes config set-author",
+        "git config user.email",
+        "--allow-anonymous",
+    ] {
+        assert!(
+            no_author_err.contains(expected),
+            "missing {expected} in: {no_author_err}"
+        );
+    }
+
+    // Invalid git user.email ("Alice <alice@example.com>") is NOT accepted as pushed_by and still fails closed.
+    let bad_git = tmp.path().join("bad.gitconfig");
+    fs::write(&bad_git, "[user]\n\temail = Alice <alice@example.com>\n").unwrap();
+    let push_bad_git = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &bad_git,
+        &["push", "--current-repo", "--yes"],
+        &[],
+    );
+    assert!(!push_bad_git.status.success());
+
+    // Invalid FUNES_AUTHOR (empty or Display Name <email>) fails closed even if config/git has a valid author!
+    let global_git = tmp.path().join("global.gitconfig");
+    fs::write(&global_git, "[user]\n\temail = global@example.com\n").unwrap();
+    for bad_env in ["", "   ", "Alice <alice@example.com>"] {
+        let bad_out = run_hermetic(
+            &alice_home,
+            &repo_dir,
+            &global_git,
+            &["push", "--current-repo", "--yes"],
+            &[("FUNES_AUTHOR", bad_env)],
+        );
+        assert!(!bad_out.status.success(), "FUNES_AUTHOR={bad_env:?} must fail closed");
+        assert!(
+            String::from_utf8_lossy(&bad_out.stderr).contains("FUNES_AUTHOR"),
+            "{}",
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+    }
+
+    // 2. Verify full precedence chain via `config get-author`:
+    //    global git -> repo-local git -> [identity].author -> FUNES_AUTHOR -> clear-author.
+    let g1 = run_hermetic(&alice_home, &repo_dir, &global_git, &["config", "get-author"], &[]);
+    support::assert_success(&g1);
+    assert_eq!(String::from_utf8_lossy(&g1.stdout).trim(), "global@example.com");
+
+    assert!(Command::new("git")
+        .args([
+            "-C",
+            repo_dir.to_str().unwrap(),
+            "config",
+            "user.email",
+            "repo-git@example.com"
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let g2 = run_hermetic(&alice_home, &repo_dir, &global_git, &["config", "get-author"], &[]);
+    support::assert_success(&g2);
+    assert_eq!(String::from_utf8_lossy(&g2.stdout).trim(), "repo-git@example.com");
+
+    let bad_set = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &global_git,
+        &["config", "set-author", "Alice <alice@example.com>"],
+        &[],
+    );
+    assert!(!bad_set.status.success());
+
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &global_git,
+        &["config", "set-author", "alice@example.com"],
+        &[],
+    ));
+    let g3 = run_hermetic(&alice_home, &repo_dir, &global_git, &["config", "get-author"], &[]);
+    support::assert_success(&g3);
+    assert_eq!(String::from_utf8_lossy(&g3.stdout).trim(), "alice@example.com");
+
+    let g4 = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &global_git,
+        &["config", "get-author"],
+        &[("FUNES_AUTHOR", "env-override@example.com")],
+    );
+    support::assert_success(&g4);
+    assert_eq!(String::from_utf8_lossy(&g4.stdout).trim(), "env-override@example.com");
+
+    // 3. Push Alice's turns (`alice@example.com` from [identity].author).
+    let p_alice = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &global_git,
+        &["push", "--current-repo", "--yes"],
+        &[],
+    );
+    support::assert_success(&p_alice);
+
+    // Clear [identity].author and remove repo-local user.email to verify `--allow-anonymous` on a second session!
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["config", "clear-author"],
+        &[],
+    ));
+    assert!(Command::new("git")
+        .args(["-C", repo_dir.to_str().unwrap(), "config", "--unset", "user.email"])
+        .status()
+        .unwrap()
+        .success());
+
+    fs::write(
+        alice_turns.join("anon.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"anon-s2\",\"cwd\":{},\"turn_uuid\":\"t0\",\"seq\":0,\"ts\":\"2026-12-28T10:05:00Z\",\"role\":\"user\",\"harness\":\"pi\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"anonymous hotfix investigation\"}}]}}\n",
+            serde_json::to_string(repo_dir.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["index", alice_turns.to_str().unwrap(), "--yes"],
+        &[],
+    ));
+    let p_anon = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &[
+            "push",
+            "--current-repo",
+            "--sessions",
+            "anon-s2",
+            "--allow-anonymous",
+            "--yes",
+        ],
+        &[],
+    );
+    support::assert_success(&p_anon);
+
+    // 4. Bob inherits `shared-s1` at seq=2 and pushes with `FUNES_AUTHOR=bob@example.com`.
+    let bob_home = tmp.path().join("bob-funes");
+    let bob_turns = tmp.path().join("bob-turns");
+    fs::create_dir_all(&bob_turns).unwrap();
+    support::assert_success(&run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["config", "set-repo", "acme/service-a", uri],
+        &[],
+    ));
+    fs::write(
+        bob_turns.join("s1-cont.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"shared-s1\",\"cwd\":{},\"turn_uuid\":\"t2\",\"seq\":2,\"ts\":\"2026-12-28T10:10:00Z\",\"role\":\"assistant\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"bob completed stage two verification\"}}]}}\n",
+            serde_json::to_string(repo_dir.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["index", bob_turns.to_str().unwrap(), "--yes"],
+        &[],
+    ));
+    support::assert_success(&run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["push", "--current-repo", "--yes", "--compact"],
+        &[("FUNES_AUTHOR", "bob@example.com")],
+    ));
+
+    // 5. Default `funes sessions` stays 100% free of `author=`, while `--show-author` renders
+    //    `author=alice@example.com,bob@example.com` (in seq order!) and `author=-` for `anon-s2`.
+    let default_sess = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--current-repo"],
+        &[],
+    );
+    support::assert_success(&default_sess);
+    let default_out = String::from_utf8_lossy(&default_sess.stdout);
+    assert!(
+        !default_out.contains("author="),
+        "default sessions must stay byte-stable:\n{default_out}"
+    );
+    assert!(
+        default_out.contains("[2026-12-28T10:00:00Z → 2026-12-28T10:10:00Z] claude acme/service-a 3 turns shared-s1\n"),
+        "{default_out}"
+    );
+
+    let show_sess = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--current-repo", "--show-author"],
+        &[],
+    );
+    support::assert_success(&show_sess);
+    let show_out = String::from_utf8_lossy(&show_sess.stdout);
+    assert!(
+        show_out.contains("3 turns shared-s1 author=alice@example.com,bob@example.com\n"),
+        "{show_out}"
+    );
+    assert!(show_out.contains("1 turns anon-s2 author=-\n"), "{show_out}");
+
+    // Case-insensitive `--author` filter on `sessions` and `recall`.
+    let bob_only = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--current-repo", "--author", "BOB@EXAMPLE", "--show-author"],
+        &[],
+    );
+    support::assert_success(&bob_only);
+    let bob_only_out = String::from_utf8_lossy(&bob_only.stdout);
+    assert!(
+        bob_only_out.contains("shared-s1") && !bob_only_out.contains("anon-s2"),
+        "{bob_only_out}"
+    );
+
+    let rec_alice = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["recall", "stage", "--current-repo", "--author", "ALICE", "--oneline"],
+        &[],
+    );
+    support::assert_success(&rec_alice);
+    let rec_alice_out = String::from_utf8_lossy(&rec_alice.stdout);
+    assert!(rec_alice_out.contains("stage one checkpoint"), "{rec_alice_out}");
+    assert!(!rec_alice_out.contains("bob completed stage two"), "{rec_alice_out}");
+    assert!(!rec_alice_out.contains("anonymous hotfix"), "{rec_alice_out}");
+
+    // 6. Bound-memory overlay (`Target::session_pools`): when Bob adds an unpushed turn seq=3 to
+    //    `shared-s1` on a host bound to `uri`, bare `funes sessions --show-author` preserves
+    //    `author=alice@example.com,bob@example.com` alongside the updated 4-turn count!
+    fs::write(bob_home.join("bound"), format!("{uri}\n")).unwrap();
+    fs::write(
+        bob_turns.join("s1-local.funes.jsonl"),
+        format!(
+            "{{\"format\":1,\"session_id\":\"shared-s1\",\"cwd\":{},\"turn_uuid\":\"t3\",\"seq\":3,\"ts\":\"2026-12-28T10:15:00Z\",\"role\":\"user\",\"harness\":\"claude\",\"blocks\":[{{\"block_type\":\"text\",\"text\":\"unpushed local follow-up\"}}]}}\n",
+            serde_json::to_string(repo_dir.to_str().unwrap()).unwrap(),
+        ),
+    )
+    .unwrap();
+    support::assert_success(&run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["index", bob_turns.to_str().unwrap(), "--yes"],
+        &[],
+    ));
+    let bound_sess = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--show-author"],
+        &[],
+    );
+    support::assert_success(&bound_sess);
+    let bound_out = String::from_utf8_lossy(&bound_sess.stdout);
+    assert!(
+        bound_out.contains("2 turns shared-s1 author=alice@example.com,bob@example.com\n"),
+        "bound overlay must preserve remote pushed_by:\n{bound_out}"
+    );
+    fs::remove_file(bob_home.join("bound")).unwrap();
+
+    // 7. `funes export`: local `--author` gives actionable hint; `--current-repo --author` exports
+    //    with `extra.pushed_by = "alice@example.com,bob@example.com"`!
+    let bad_exp_dir = tmp.path().join("bad-exp");
+    let local_exp_err = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["export", bad_exp_dir.to_str().unwrap(), "--author", "alice"],
+        &[],
+    );
+    assert!(!local_exp_err.status.success());
+    let exp_err_msg = String::from_utf8_lossy(&local_exp_err.stderr);
+    assert!(
+        exp_err_msg.contains("--current-repo") && exp_err_msg.contains("--memory"),
+        "{exp_err_msg}"
+    );
+
+    let remote_exp_dir = tmp.path().join("remote-exp");
+    let remote_exp = run_hermetic(
+        &bob_home,
+        &repo_dir,
+        &empty_global_git,
+        &[
+            "export",
+            remote_exp_dir.to_str().unwrap(),
+            "--current-repo",
+            "--author",
+            "alice",
+        ],
+        &[],
+    );
+    support::assert_success(&remote_exp);
+    assert!(remote_exp_dir.join("shared-s1.json").is_file());
+    assert!(!remote_exp_dir.join("anon-s2.json").exists());
+    let traj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(remote_exp_dir.join("shared-s1.json")).unwrap()).unwrap();
+    assert_eq!(
+        traj["extra"]["pushed_by"].as_str(),
+        Some("alice@example.com,bob@example.com")
+    );
+
+    // 8. Remote 21-column -> 22-column schema evolution on FakeGcs + subsequent 21-column append!
+    let legacy_uri = "gs://team-bucket/legacy-21col";
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let gcs_opts = funes::gcs::storage_options(&funes::config::GcsConfig {
+        endpoint: Some(base_url.clone()),
+        skip_signature: Some(true),
+        ..Default::default()
+    });
+    let legacy_table_uri = funes::memory::dataset::table_uri(legacy_uri);
+    rt.block_on(async {
+        let t = funes::traces::Turn {
+            format: funes::traces::FORMAT_VERSION,
+            session_id: "legacy-s0".into(),
+            cwd: Some("/work/legacy".into()),
+            workdir: "-work-legacy".into(),
+            turn_uuid: "lt0".into(),
+            parent_uuid: None,
+            seq: 0,
+            ts: "2026-12-01T00:00:00Z".into(),
+            role: "user".into(),
+            model: None,
+            blocks: vec![funes::traces::Block {
+                block_type: "text".into(),
+                text: "pre-1.19 twenty-one column remote baseline".into(),
+                tool_name: None,
+                tool_use_id: None,
+                is_error: None,
+            }],
+            source_path: "/legacy.jsonl".into(),
+            harness: "claude".into(),
+        };
+        let chunks = funes::chunk::chunks_from_turns(&[t], true);
+        let vecs = vec![vec![0.1f32; funes::memory::dataset::DIM as usize]; chunks.len()];
+        let full_ds_dir = tmp.path().join("seed-21");
+        // Build with 21 columns (without `pushed_by`), build FTS index, directly on FakeGcs!
+        let local_uri = funes::memory::dataset::table_uri(&full_ds_dir);
+        let full_schema = arrow_schema::Schema::new_with_metadata(
+            vec![
+                arrow_schema::Field::new("id", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("session_id", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("workdir", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("turn_uuid", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("parent_uuid", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("seq", arrow_schema::DataType::Int64, true),
+                arrow_schema::Field::new("ts", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("role", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("block_type", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("tool_name", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("source_path", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("block_idx", arrow_schema::DataType::Int64, true),
+                arrow_schema::Field::new("split_idx", arrow_schema::DataType::Int64, true),
+                arrow_schema::Field::new(
+                    "vector",
+                    arrow_schema::DataType::FixedSizeList(
+                        Arc::new(arrow_schema::Field::new("item", arrow_schema::DataType::Float32, true)),
+                        funes::memory::dataset::DIM,
+                    ),
+                    true,
+                ),
+                arrow_schema::Field::new("harness", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("repo", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("tool_use_id", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("model", arrow_schema::DataType::Utf8, true),
+                arrow_schema::Field::new("is_error", arrow_schema::DataType::Boolean, true),
+                arrow_schema::Field::new("cwd", arrow_schema::DataType::Utf8, true),
+            ],
+            HashMap::from([(
+                "embedding_model".to_string(),
+                funes::memory::dataset::model::ENGLISH.id().to_string(),
+            )]),
+        );
+        let schema_21 = Arc::new(full_schema);
+        let s = |v: Option<&str>| -> arrow_array::ArrayRef { Arc::new(arrow_array::StringArray::from(vec![v])) };
+        let i = |v: i64| -> arrow_array::ArrayRef { Arc::new(arrow_array::Int64Array::from(vec![v])) };
+        let vec_arr = arrow_array::FixedSizeListArray::from_iter_primitive::<arrow_array::types::Float32Type, _, _>(
+            vecs.iter()
+                .map(|v| Some(v.iter().map(|&x| Some(x)).collect::<Vec<_>>())),
+            funes::memory::dataset::DIM,
+        );
+        let c = &chunks[0];
+        let batch_21 = arrow_array::RecordBatch::try_new(
+            schema_21.clone(),
+            vec![
+                s(Some(&c.id)),
+                s(Some(&c.text)),
+                s(Some(&c.session_id)),
+                s(Some(&c.workdir)),
+                s(Some(&c.turn_uuid)),
+                s(None),
+                i(c.seq),
+                s(Some(&c.ts)),
+                s(Some(&c.role)),
+                s(Some(&c.block_type)),
+                s(None),
+                s(Some(&c.source_path)),
+                i(c.block_idx),
+                i(c.split_idx),
+                Arc::new(vec_arr),
+                s(Some(&c.harness)),
+                s(Some("acme/service-a")),
+                s(None),
+                s(None),
+                Arc::new(arrow_array::BooleanArray::from(vec![None])),
+                s(c.cwd.as_deref()),
+            ],
+        )
+        .unwrap();
+        let params = lance::dataset::WriteParams {
+            store_params: Some(lance_io::object_store::ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance_io::object_store::StorageOptionsAccessor::with_static_options(gcs_opts.clone()),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let _ = local_uri;
+        let mut ds = lance::dataset::Dataset::write(
+            arrow_array::RecordBatchIterator::new([Ok(batch_21)], schema_21.clone()),
+            &legacy_table_uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+        funes::memory::dataset::build_indexes(&mut ds, |_| {}).await.unwrap();
+        assert_eq!(arrow_schema::Schema::from(ds.schema()).fields().len(), 21);
+        assert!(!funes::memory::dataset::has_column(&ds, "pushed_by"));
+    });
+
+    // Before 1.19 push: `--show-author` works (`author=-`), while `--author` fails closed!
+    let leg_show = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--memory", legacy_uri, "--show-author"],
+        &[],
+    );
+    support::assert_success(&leg_show);
+    assert!(String::from_utf8_lossy(&leg_show.stdout).contains("legacy-s0 author=-\n"));
+
+    let leg_fail = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--memory", legacy_uri, "--author", "alice"],
+        &[],
+    );
+    assert!(!leg_fail.status.success());
+    assert!(
+        String::from_utf8_lossy(&leg_fail.stderr).contains("predates the pushed_by facet"),
+        "{}",
+        String::from_utf8_lossy(&leg_fail.stderr)
+    );
+
+    // Push 1.19.0 session onto the 21-column FakeGcs dataset -> evolves remote to 22 columns!
+    let push_evolve = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["push", legacy_uri, "--sessions", "shared-s1", "--yes"],
+        &[("FUNES_AUTHOR", "carol@example.com")],
+    );
+    support::assert_success(&push_evolve);
+
+    // Simulate an older 1.17.0 teammate appending a 21-column batch AFTER the 22-column evolution!
+    rt.block_on(async {
+        let mut ds = funes::memory::dataset::open(&legacy_table_uri, gcs_opts.clone())
+            .await
+            .unwrap();
+        assert!(funes::memory::dataset::has_column(&ds, "pushed_by"));
+        let full_schema = arrow_schema::Schema::from(ds.schema());
+        let fields_21: Vec<arrow_schema::Field> = full_schema.fields()[..21].iter().map(|f| (**f).clone()).collect();
+        let schema_21 = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields_21,
+            full_schema.metadata().clone(),
+        ));
+        let s = |v: Option<&str>| -> arrow_array::ArrayRef { Arc::new(arrow_array::StringArray::from(vec![v])) };
+        let i = |v: i64| -> arrow_array::ArrayRef { Arc::new(arrow_array::Int64Array::from(vec![v])) };
+        let vec_arr = arrow_array::FixedSizeListArray::from_iter_primitive::<arrow_array::types::Float32Type, _, _>(
+            std::iter::once(Some(vec![Some(0.2f32); funes::memory::dataset::DIM as usize])),
+            funes::memory::dataset::DIM,
+        );
+        let batch_21 = arrow_array::RecordBatch::try_new(
+            schema_21.clone(),
+            vec![
+                s(Some("old-client-row-1")),
+                s(Some("older 1.17 teammate append after migration")),
+                s(Some("legacy-s1")),
+                s(Some("-work-legacy")),
+                s(Some("lt1")),
+                s(None),
+                i(0),
+                s(Some("2026-12-29T00:00:00Z")),
+                s(Some("user")),
+                s(Some("text")),
+                s(None),
+                s(Some("/legacy2.jsonl")),
+                i(0),
+                i(0),
+                Arc::new(vec_arr),
+                s(Some("pi")),
+                s(Some("acme/service-a")),
+                s(None),
+                s(None),
+                Arc::new(arrow_array::BooleanArray::from(vec![None])),
+                s(Some("/work/legacy")),
+            ],
+        )
+        .unwrap();
+        ds.append(arrow_array::RecordBatchIterator::new([Ok(batch_21)], schema_21), None)
+            .await
+            .unwrap();
+    });
+
+    // Compact + read evolved dataset containing 21-col baseline + 22-col carol push + 21-col append!
+    support::assert_success(&run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["compact", legacy_uri],
+        &[],
+    ));
+    let evolved_list = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--memory", legacy_uri, "--show-author"],
+        &[],
+    );
+    support::assert_success(&evolved_list);
+    let evolved_out = String::from_utf8_lossy(&evolved_list.stdout);
+    assert!(evolved_out.contains("legacy-s0 author=-\n"), "{evolved_out}");
+    assert!(
+        evolved_out.contains("shared-s1 author=carol@example.com\n"),
+        "{evolved_out}"
+    );
+    assert!(evolved_out.contains("legacy-s1 author=-\n"), "{evolved_out}");
+
+    let carol_only = run_hermetic(
+        &alice_home,
+        &repo_dir,
+        &empty_global_git,
+        &["sessions", "--memory", legacy_uri, "--author", "carol"],
+        &[],
+    );
+    support::assert_success(&carol_only);
+    let carol_out = String::from_utf8_lossy(&carol_only.stdout);
+    assert!(
+        carol_out.contains("shared-s1") && !carol_out.contains("legacy-s0") && !carol_out.contains("legacy-s1"),
+        "{carol_out}"
     );
 }

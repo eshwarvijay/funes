@@ -57,6 +57,9 @@ enum Cmd {
         /// Restrict to turns whose checkout resolved to this repo (`owner/name`).
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
+        /// Restrict to chunks pushed by an author matching this case-insensitive substring.
+        #[arg(long, value_name = "SUBSTR")]
+        author: Option<String>,
         /// Restrict to turns on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
@@ -168,6 +171,12 @@ enum Cmd {
         /// Keep only sessions whose checkout resolved to this repo (`owner/name`).
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
+        /// Keep only sessions pushed by an author matching this case-insensitive substring.
+        #[arg(long, value_name = "SUBSTR")]
+        author: Option<String>,
+        /// Append `author=<pushed_by_or_->` to each listed session row.
+        #[arg(long)]
+        show_author: bool,
         /// Keep only sessions that started on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
@@ -213,6 +222,9 @@ enum Cmd {
         /// Keep only sessions whose checkout resolved to this repo (`owner/name`).
         #[arg(long, value_name = "OWNER/NAME")]
         repo: Option<String>,
+        /// Keep only sessions pushed by an author matching this case-insensitive substring.
+        #[arg(long, value_name = "SUBSTR")]
+        author: Option<String>,
         /// Keep only sessions that started on or after this date (`YYYY-MM-DD`).
         #[arg(long, value_name = "DATE")]
         since: Option<String>,
@@ -224,8 +236,12 @@ enum Cmd {
         sessions: Vec<String>,
         /// Memory to export: a local path, `gs://<bucket>[/<prefix>]`, `<org>/<repo>`, an `hf://…`
         /// URI, or a configured `[remotes]` alias. Omit for your local memory.
-        #[arg(long, value_name = "MEMORY")]
+        #[arg(long, value_name = "MEMORY", conflicts_with = "current_repo")]
         memory: Option<String>,
+        /// Export from the per-repo remote configured in `[repo_remotes]` for the current
+        /// directory's git `origin` repository.
+        #[arg(long, conflicts_with = "memory")]
+        current_repo: bool,
     },
     /// Show the local index, and the memory this host is bound to with what this host has yet to
     /// push there.
@@ -259,6 +275,9 @@ enum Cmd {
         /// remote does not already hold.
         #[arg(long, value_name = "SESSION")]
         sessions: Vec<String>,
+        /// Allow publishing to a repository-scoped remote even when no author identity is configured.
+        #[arg(long)]
+        allow_anonymous: bool,
     },
     /// Compact a memory: merge its small fragments, add its unindexed rows to the search indexes, and
     /// delete its old versions.
@@ -401,6 +420,16 @@ enum ConfigAction {
         #[arg(long, value_name = "CHECKOUT")]
         from_checkout: Option<PathBuf>,
     },
+    /// Set `[identity].author` in `~/.funes/config.toml` for stamping `pushed_by` on remote pushes.
+    SetAuthor {
+        /// Author handle or email (`alice` or `alice@example.com`).
+        #[arg(value_name = "AUTHOR")]
+        author: String,
+    },
+    /// Print the effective resolved author identity (`FUNES_AUTHOR`, `[identity].author`, or `git config user.email`).
+    GetAuthor,
+    /// Clear `[identity].author` from `~/.funes/config.toml`.
+    ClearAuthor,
 }
 
 // Flattened into every ask agent so they share the question positional and the read `--memory`
@@ -497,6 +526,7 @@ async fn run() -> Result<()> {
             role,
             harness,
             repo,
+            author,
             since,
             until,
             memory,
@@ -514,6 +544,7 @@ async fn run() -> Result<()> {
                     role,
                     harness,
                     repo,
+                    author,
                     since,
                     until,
                 },
@@ -542,6 +573,8 @@ async fn run() -> Result<()> {
         }
         Cmd::Sessions {
             repo,
+            author,
+            show_author,
             since,
             until,
             limit,
@@ -550,6 +583,8 @@ async fn run() -> Result<()> {
         } => {
             let filter = recall::SessionFilter {
                 repo,
+                author,
+                show_author,
                 since,
                 until,
                 limit,
@@ -576,20 +611,28 @@ async fn run() -> Result<()> {
             dir,
             harness,
             repo,
+            author,
             since,
             until,
             sessions,
             memory,
+            current_repo,
         } => {
-            funes::config::Config::load()?;
+            let resolved_memory = if current_repo {
+                Target::resolve_current_repo()?.into_memory()
+            } else {
+                funes::config::Config::load()?;
+                memory::Memory::resolve(memory)
+            };
             let filter = export::ExportFilter {
                 harness,
                 repo,
+                author,
                 since,
                 until,
                 sessions,
             };
-            print!("{}", export::run(&dir, memory::Memory::resolve(memory), filter).await?);
+            print!("{}", export::run(&dir, resolved_memory, filter).await?);
             Ok(())
         }
         Cmd::Get {
@@ -655,6 +698,7 @@ async fn run() -> Result<()> {
             current_repo,
             all_repos,
             sessions,
+            allow_anonymous,
         } => {
             let pushed = push::run_scoped(
                 memory.as_deref(),
@@ -665,6 +709,7 @@ async fn run() -> Result<()> {
                     current_repo,
                     all_repos,
                     sessions,
+                    allow_anonymous,
                 },
             )
             .await?;
@@ -692,6 +737,9 @@ async fn run() -> Result<()> {
                 ConfigAction::RecordWorktree { path, from_checkout } => {
                     config::record_worktree(&path, from_checkout.as_deref())?
                 }
+                ConfigAction::SetAuthor { author } => config::set_author(&author)?,
+                ConfigAction::GetAuthor => config::get_author()?,
+                ConfigAction::ClearAuthor => config::clear_author()?,
             };
             print!("{out}");
             Ok(())
@@ -731,6 +779,8 @@ mod tests {
             "pi",
             "--repo",
             "huggingface/funes",
+            "--author",
+            "alice",
             "--since",
             "2026-12-01",
             "--until",
@@ -747,10 +797,12 @@ mod tests {
             dir,
             harness,
             repo,
+            author,
             since,
             until,
             sessions,
             memory,
+            current_repo,
         } = cli.cmd
         else {
             panic!("expected Export");
@@ -758,10 +810,13 @@ mod tests {
         assert_eq!(dir, std::path::Path::new("trajs"));
         assert_eq!(harness.as_deref(), Some("pi"));
         assert_eq!(repo.as_deref(), Some("huggingface/funes"));
+        assert_eq!(author.as_deref(), Some("alice"));
         assert_eq!(since.as_deref(), Some("2026-12-01"));
         assert_eq!(until.as_deref(), Some("2026-12-08"));
         assert_eq!(sessions, vec!["s1", "s2"]);
         assert_eq!(memory.as_deref(), Some("org/memory"));
+        assert!(!current_repo);
+        assert!(Cli::try_parse_from(["funes", "export", "trajs", "--memory", "org/mem", "--current-repo"]).is_err());
     }
 
     #[test]
@@ -920,5 +975,33 @@ mod tests {
                 ..
             }
         ));
+        let cli = Cli::try_parse_from(["funes", "push", "--current-repo", "--allow-anonymous", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Push {
+                current_repo: true,
+                allow_anonymous: true,
+                yes: true,
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "sessions", "--author", "alice", "--show-author"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Sessions {
+                author: Some(ref a),
+                show_author: true,
+                ..
+            } if a == "alice"
+        ));
+        let cli = Cli::try_parse_from(["funes", "config", "set-author", "alice@example.com"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Config {
+                action: super::ConfigAction::SetAuthor { ref author }
+            } if author == "alice@example.com"
+        ));
+        assert!(Cli::try_parse_from(["funes", "config", "get-author"]).is_ok());
+        assert!(Cli::try_parse_from(["funes", "config", "clear-author"]).is_ok());
     }
 }

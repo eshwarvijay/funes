@@ -48,6 +48,10 @@ pub struct RecallRequest {
     pub harness: Option<String>,
     #[schemars(description = "Restrict to turns whose checkout resolved to this repo, as `owner/name`")]
     pub repo: Option<String>,
+    #[schemars(
+        description = "Restrict to chunks pushed by an author matching this case-insensitive substring (requires a memory pushed with funes 1.19.0+)"
+    )]
+    pub author: Option<String>,
     #[schemars(description = "Restrict to turns on or after this date, `YYYY-MM-DD`")]
     pub since: Option<String>,
     #[schemars(description = "Restrict to turns on or before this date, `YYYY-MM-DD`")]
@@ -82,6 +86,14 @@ pub struct GetRequest {
 pub struct SessionsRequest {
     #[schemars(description = "Keep only sessions whose checkout resolved to this repo, as `owner/name`")]
     pub repo: Option<String>,
+    #[schemars(
+        description = "Keep only sessions pushed by an author matching this case-insensitive substring (requires a memory pushed with funes 1.19.0+)"
+    )]
+    pub author: Option<String>,
+    #[schemars(
+        description = "Append `author=<pushed_by_or_->` to each listed session row (off by default so the standard row contract stays unchanged)"
+    )]
+    pub show_author: Option<bool>,
     #[schemars(description = "Keep only sessions that started on or after this date, `YYYY-MM-DD`")]
     pub since: Option<String>,
     #[schemars(description = "Keep only sessions that started on or before this date, `YYYY-MM-DD`")]
@@ -301,6 +313,7 @@ impl Funes {
             role,
             harness,
             repo,
+            author,
             since,
             until,
             memory,
@@ -319,6 +332,7 @@ impl Funes {
                         role,
                         harness,
                         repo,
+                        author,
                         since,
                         until,
                     },
@@ -371,6 +385,8 @@ impl Funes {
         &self,
         Parameters(SessionsRequest {
             repo,
+            author,
+            show_author,
             since,
             until,
             limit,
@@ -380,6 +396,8 @@ impl Funes {
     ) -> String {
         let filter = recall::SessionFilter {
             repo,
+            author,
+            show_author: show_author.unwrap_or(false),
             since,
             until,
             limit,

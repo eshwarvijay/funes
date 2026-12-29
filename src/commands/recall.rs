@@ -31,7 +31,46 @@ const HIT_COLS: &[&str] = &[
     "block_type",
     "seq",
     "harness",
+    "pushed_by",
 ];
+
+/// Error returned when `--author` is requested on a pre-1.19.0 dataset without `pushed_by`.
+pub(crate) const MISSING_PUSHED_BY_ERR: &str =
+    "this memory predates the pushed_by facet — push with funes 1.19.0+ or drop --author";
+
+/// Whether `c` is an ASCII/Unicode control character or a Unicode BiDi/invisible format character.
+pub(crate) fn is_terminal_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}'
+        )
+}
+
+/// Validate a `--author` substring filter: non-empty, <= 128 bytes, and free of control/BiDi chars.
+pub(crate) fn parse_author_filter(raw: &str) -> Result<String> {
+    if raw.chars().any(is_terminal_unsafe) {
+        bail!("invalid `--author` filter: control and BiDi format characters are not allowed");
+    }
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() {
+        bail!("`--author` filter cannot be empty");
+    }
+    if trimmed.len() > 128 {
+        bail!("`--author` filter exceeds 128 bytes");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Case-insensitive substring match against a session's comma-joined `pushed_by` authors.
+pub(crate) fn matches_author(stored_csv: &str, needle: &str) -> bool {
+    let needle_lower = needle.trim_ascii().to_lowercase();
+    !needle_lower.is_empty()
+        && stored_csv
+            .split(',')
+            .filter(|a| !a.is_empty())
+            .any(|a| a.to_lowercase().contains(&needle_lower))
+}
 
 /// Scanned row for `get`: (seq, turn_uuid, ts, role, block_idx, split_idx, text).
 type TurnRow = (i64, String, String, String, i64, i64, String);
@@ -54,6 +93,7 @@ pub struct Hit {
     pub ts: String,
     pub block_type: String,
     pub harness: String,
+    pub pushed_by: String,
     /// The prose turns framing the hit's exchange, attached in full: the prompt that opened it, its
     /// final summary and the next prompt.
     pub exchange: Vec<ExchangeTurn>,
@@ -120,6 +160,8 @@ pub struct Session {
     pub harness: String,
     /// The session's source repo(s) as `owner/name`, space-joined; empty when unresolvable.
     pub repo: String,
+    /// Distinct non-empty `pushed_by` authors in `seq` order, comma-joined; empty when unpushed/anonymous.
+    pub pushed_by: String,
     /// Distinct turns, not rows: chunking is an indexing artifact, and a turn is what `get` reads,
     /// so this counts (seq, turn_uuid) pairs. A uuid alone would undercount — a compacted
     /// transcript replays turns under a uuid it has already used.
@@ -222,6 +264,7 @@ fn build_where(
     role: Option<&str>,
     harness: &[String],
     repo: Option<&str>,
+    author: Option<&str>,
     days: &DayRange,
 ) -> Result<String> {
     let mut clauses = vec![dataset::eq("block_type", block_type)];
@@ -237,6 +280,9 @@ fn build_where(
     // A checkout that did not resolve stored no repo, so its turns match none.
     if let Some(r) = repo {
         clauses.push(dataset::has_word("repo", parse_repo(r)?));
+    }
+    if let Some(a) = author {
+        clauses.push(dataset::contains_ci("pushed_by", a));
     }
     clauses.extend(days.clauses()?);
     Ok(clauses.join(" AND "))
@@ -441,6 +487,8 @@ pub struct RecallFilter {
     pub harness: Option<String>,
     /// Keep turns whose stored repo names this `owner/name`.
     pub repo: Option<String>,
+    /// Keep chunks whose `pushed_by` matches this case-insensitive substring.
+    pub author: Option<String>,
     /// Keep turns on or after this `YYYY-MM-DD`.
     pub since: Option<String>,
     /// Keep turns on or before this `YYYY-MM-DD`.
@@ -495,15 +543,24 @@ impl Candidates {
 }
 
 impl Search {
+    /// Whether this search filters on the remote-stamped `pushed_by` column.
+    pub(crate) fn requires_pushed_by(&self) -> bool {
+        self.migrated.contains(&"pushed_by")
+    }
+
     /// Search for `query`, up to `candidates` rows per memory that `filter` keeps.
     pub fn new(query: String, candidates: usize, filter: RecallFilter) -> Result<Self> {
         let harness = filter.harness.clone().map(harness_spellings).unwrap_or_default();
+        let author = filter.author.as_deref().map(parse_author_filter).transpose()?;
         let mut migrated = Vec::new();
         if filter.harness.is_some() {
             migrated.push("harness");
         }
         if filter.repo.is_some() {
             migrated.push("repo");
+        }
+        if author.is_some() {
+            migrated.push("pushed_by");
         }
         let block_types = match filter.block_type.as_deref() {
             Some(bt) => vec![bt],
@@ -517,6 +574,7 @@ impl Search {
                     filter.role.as_deref(),
                     &harness,
                     filter.repo.as_deref(),
+                    author.as_deref(),
                     &filter.days(),
                 )
             })
@@ -537,7 +595,10 @@ impl Search {
         let read = open_read(memory).await?;
         // A filter on a migrated column needs the column. On an un-migrated memory it would fail
         // deep inside Lance with an opaque schema error, so refuse with a clear message instead.
-        if let Some(column) = self.migrated.iter().find(|c| !dataset::has_column(&read.ds, c)) {
+        if let Some(&column) = self.migrated.iter().find(|c| !dataset::has_column(&read.ds, c)) {
+            if column == "pushed_by" {
+                bail!("{MISSING_PUSHED_BY_ERR}");
+            }
             bail!("this memory predates the {column} facet — reindex it, or drop --{column}");
         }
         let model = dataset::embedding_model(&read.ds)?;
@@ -899,13 +960,14 @@ async fn fts_candidates(ds: &Dataset, query: &str, limit: usize, filter: Option<
     hits_of(&dataset::full_text(ds, query, limit, filter, &hit_cols(ds)).await?)
 }
 
-/// `HIT_COLS`, minus `harness` on an un-migrated memory, which [`hits_of`] then reads as "".
+/// `HIT_COLS`, minus migrated columns on an un-migrated memory, which [`hits_of`] then reads as "".
 fn hit_cols(ds: &Dataset) -> Vec<&'static str> {
     let has_harness = dataset::has_column(ds, "harness");
+    let has_pushed_by = dataset::has_column(ds, "pushed_by");
     HIT_COLS
         .iter()
         .copied()
-        .filter(|&c| c != "harness" || has_harness)
+        .filter(|&c| (c != "harness" || has_harness) && (c != "pushed_by" || has_pushed_by))
         .collect()
 }
 
@@ -916,7 +978,7 @@ fn hits_of(batches: &[RecordBatch]) -> Result<Vec<(u64, Hit)>> {
     for batch in batches {
         let row_ids = dataset::row_ids(batch)?;
         let scores = dataset::search_scores(batch)?;
-        let (chunk_id, text, sess, proj, turn, ts, bt, harness) = (
+        let (chunk_id, text, sess, proj, turn, ts, bt, harness, pushed_by) = (
             dataset::strs(batch, "id"),
             dataset::strs(batch, "text"),
             dataset::strs(batch, "session_id"),
@@ -925,6 +987,7 @@ fn hits_of(batches: &[RecordBatch]) -> Result<Vec<(u64, Hit)>> {
             dataset::strs(batch, "ts"),
             dataset::strs(batch, "block_type"),
             dataset::strs(batch, "harness"),
+            dataset::strs(batch, "pushed_by"),
         );
         let seq = dataset::ints(batch, "seq");
         for (i, &score) in scores.iter().enumerate() {
@@ -941,6 +1004,7 @@ fn hits_of(batches: &[RecordBatch]) -> Result<Vec<(u64, Hit)>> {
                     ts: ts.get(i).to_string(),
                     block_type: bt.get(i).to_string(),
                     harness: harness.get(i).to_string(),
+                    pushed_by: pushed_by.get(i).to_string(),
                     exchange: Vec::new(),
                     memory: String::new(),
                     fused: 0.0,
@@ -1065,6 +1129,10 @@ pub async fn get_turns(memory: Memory, session_id: String, range: TurnRange) -> 
 pub struct SessionFilter {
     /// Keep sessions whose stored repo names this `owner/name`.
     pub repo: Option<String>,
+    /// Keep sessions pushed by an author matching this case-insensitive substring.
+    pub author: Option<String>,
+    /// Append `author=<pushed_by_or_->` to each rendered session header row.
+    pub show_author: bool,
     /// Keep sessions that started on or after this `YYYY-MM-DD`.
     pub since: Option<String>,
     /// Keep sessions that started on or before this `YYYY-MM-DD`.
@@ -1084,6 +1152,11 @@ impl SessionFilter {
         // checkout didn't resolve at index time, which no `--repo` can claim.
         if let Some(repo) = &self.repo {
             if !s.repo.split_whitespace().any(|i| i == repo) {
+                return false;
+            }
+        }
+        if let Some(author) = &self.author {
+            if !matches_author(&s.pushed_by, author) {
                 return false;
             }
         }
@@ -1160,6 +1233,9 @@ fn check_filter(filter: &SessionFilter) -> Result<()> {
     if filter.limit == Some(0) {
         bail!("a limit of 0 would list nothing — omit it for {SESSIONS_LIMIT} rows, raise it to at most {SESSIONS_LIMIT_MAX}, and walk the rest with --offset");
     }
+    if let Some(author) = &filter.author {
+        parse_author_filter(author)?;
+    }
     filter.days().check()
 }
 
@@ -1168,6 +1244,13 @@ fn check_filter(filter: &SessionFilter) -> Result<()> {
 /// filter and the bound, so their cost follows the rows rendered rather than the size of the memory.
 pub async fn list_sessions(mut pools: Vec<SessionPool>, filter: SessionFilter) -> Result<String> {
     check_filter(&filter)?;
+    if filter.author.is_some() {
+        if let Some(primary) = pools.first() {
+            if !dataset::has_column(&primary.ds, "pushed_by") {
+                bail!("{MISSING_PUSHED_BY_ERR}");
+            }
+        }
+    }
     let note: String = pools.iter().map(|p| p.note.as_str()).collect();
     let label = pools.first().map(|p| p.label.clone()).unwrap_or_default();
     let mut seen = HashSet::new();
@@ -1218,7 +1301,13 @@ pub async fn list_sessions(mut pools: Vec<SessionPool>, filter: SessionFilter) -
             ..s
         })
         .collect();
-    Ok(crate::ui::render::sessions_agent(&note, &shown, total, filter.offset))
+    Ok(crate::ui::render::sessions_agent(
+        &note,
+        &shown,
+        total,
+        filter.offset,
+        filter.show_author,
+    ))
 }
 
 /// The opening real prompt of each session in `ids` — its earliest `user` text block that isn't
@@ -1281,7 +1370,7 @@ async fn first_prompts(ds: &Dataset, ids: &[String]) -> Result<HashMap<String, S
 /// metadata only — the opening prompts cost a `text` read, so they are fetched separately.
 async fn scan_sessions(ds: &Dataset) -> Result<Vec<Session>> {
     let mut cols = vec!["session_id", "ts", "workdir", "turn_uuid", "seq"];
-    for migrated in ["harness", "repo"] {
+    for migrated in ["harness", "repo", "pushed_by"] {
         if dataset::has_column(ds, migrated) {
             cols.push(migrated);
         }
@@ -1292,15 +1381,17 @@ async fn scan_sessions(ds: &Dataset) -> Result<Vec<Session>> {
         turns: HashSet<(i64, String)>,
         last_seq: i64,
         repos: HashMap<String, i64>,
+        authors: HashMap<String, i64>,
     }
     let by_id: HashMap<String, Fold> = dataset::scan_fold(ds, &cols, None, None, HashMap::new(), |mut by_id, batch| {
-        let (sid, ts, wd, turn, harness, repo) = (
+        let (sid, ts, wd, turn, harness, repo, pushed_by) = (
             dataset::strs(&batch, "session_id"),
             dataset::strs(&batch, "ts"),
             dataset::strs(&batch, "workdir"),
             dataset::strs(&batch, "turn_uuid"),
             dataset::strs(&batch, "harness"),
             dataset::strs(&batch, "repo"),
+            dataset::strs(&batch, "pushed_by"),
         );
         let seq = dataset::ints(&batch, "seq");
         for i in 0..batch.num_rows() {
@@ -1314,12 +1405,14 @@ async fn scan_sessions(ds: &Dataset) -> Result<Vec<Session>> {
                     workdir: wd.get(i).to_string(),
                     harness: harness.get(i).to_string(),
                     repo: String::new(),
+                    pushed_by: String::new(),
                     turns: 0,
                     first_prompt: String::new(),
                 },
                 turns: HashSet::new(),
                 last_seq: row_seq,
                 repos: HashMap::new(),
+                authors: HashMap::new(),
             });
             // Rows arrive in scan order, not time order, so the first one seen isn't the earliest.
             let row_ts = ts.get(i).to_string();
@@ -1340,6 +1433,15 @@ async fn scan_sessions(ds: &Dataset) -> Result<Vec<Session>> {
                     }
                 }
             }
+            let author = pushed_by.get(i).trim();
+            if !author.is_empty() {
+                match fold.authors.get_mut(author) {
+                    Some(first) => *first = (*first).min(row_seq),
+                    None => {
+                        fold.authors.insert(author.to_string(), row_seq);
+                    }
+                }
+            }
             fold.turns.insert((row_seq, turn.get(i).to_string()));
         }
         by_id
@@ -1351,9 +1453,12 @@ async fn scan_sessions(ds: &Dataset) -> Result<Vec<Session>> {
         .map(|fold| {
             let mut repos: Vec<(i64, String)> = fold.repos.into_iter().map(|(name, seq)| (seq, name)).collect();
             repos.sort();
+            let mut authors: Vec<(i64, String)> = fold.authors.into_iter().map(|(name, seq)| (seq, name)).collect();
+            authors.sort();
             Session {
                 turns: fold.turns.len(),
                 repo: repos.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(" "),
+                pushed_by: authors.into_iter().map(|(_, name)| name).collect::<Vec<_>>().join(","),
                 ..fold.session
             }
         })
@@ -2165,6 +2270,7 @@ mod tests {
             ts: String::new(),
             block_type: String::new(),
             harness: String::new(),
+            pushed_by: String::new(),
             exchange: Vec::new(),
             memory: String::new(),
             fused: 0.0,
@@ -2249,6 +2355,7 @@ mod tests {
                         ts: String::new(),
                         block_type: block_type.to_string(),
                         harness: String::new(),
+                        pushed_by: String::new(),
                         exchange: Vec::new(),
                         memory: String::new(),
                         fused: *fused,
@@ -2302,7 +2409,7 @@ mod tests {
     fn build_where_combines_set_filters() {
         let one = |h: &str| vec![h.to_string()];
         let any = DayRange::default();
-        let w = |bt: &str, r: Option<&str>, h: &[String], d: &DayRange| build_where(bt, r, h, None, d).unwrap();
+        let w = |bt: &str, r: Option<&str>, h: &[String], d: &DayRange| build_where(bt, r, h, None, None, d).unwrap();
         assert_eq!(w("text", None, &[], &any), "block_type = 'text'");
         assert_eq!(
             w("text", Some("user"), &[], &any),
@@ -2343,8 +2450,12 @@ mod tests {
         );
         // A repo is one word of the space-joined column.
         assert_eq!(
-            build_where("text", None, &[], Some("acme/widget"), &week).unwrap(),
+            build_where("text", None, &[], Some("acme/widget"), None, &week).unwrap(),
             "block_type = 'text' AND concat(' ', repo, ' ') LIKE '% acme/widget %' AND ts >= '2026-09-14' AND ts < '2026-09-21'"
+        );
+        assert_eq!(
+            build_where("text", None, &[], None, Some("Alice_1%2"), &any).unwrap(),
+            "block_type = 'text' AND lower(pushed_by) LIKE '%alice\\_1\\%2%' ESCAPE '\\'"
         );
         // values are escaped against filter-string injection; a bound that is not a date is refused.
         assert_eq!(
@@ -2356,13 +2467,14 @@ mod tests {
             "block_type = 'text' AND role = 'a''b'"
         );
         assert_eq!(
-            build_where("text", None, &[], Some("o'k/a_b%c\\d"), &any).unwrap(),
+            build_where("text", None, &[], Some("o'k/a_b%c\\d"), None, &any).unwrap(),
             "block_type = 'text' AND concat(' ', repo, ' ') LIKE '% o''k/a\\_b\\%c\\\\d %'"
         );
         let err = build_where(
             "text",
             None,
             &[],
+            None,
             None,
             &DayRange {
                 since: Some("x'y"),
@@ -2376,7 +2488,7 @@ mod tests {
             since: Some("2026-9-14"),
             until: None,
         };
-        assert!(build_where("text", None, &[], None, &unpadded).is_err());
+        assert!(build_where("text", None, &[], None, None, &unpadded).is_err());
         assert!(unpadded.check().is_err());
         // And a repo that is not one `owner/name`, which no row's identities could hold.
         for repo in [
@@ -2387,7 +2499,7 @@ mod tests {
             "github.com/acme/widget",
             "acme/widget upstream/widget",
         ] {
-            let err = build_where("text", None, &[], Some(repo), &any).unwrap_err();
+            let err = build_where("text", None, &[], Some(repo), None, &any).unwrap_err();
             assert!(err.to_string().contains("expected owner/name"), "{repo:?}: {err}");
         }
     }
@@ -2434,7 +2546,7 @@ mod tests {
             ("acme/widge_", &[]),
             ("acme/%", &[]),
         ] {
-            let filter = build_where("text", None, &[], Some(repo), &DayRange::default()).unwrap();
+            let filter = build_where("text", None, &[], Some(repo), None, &DayRange::default()).unwrap();
             // Both legs prefilter, so each must keep exactly the repo's turns on its own.
             let by_vector = vector_candidates(&ds, &qv, 10, Some(&filter)).await.unwrap();
             let by_text = fts_candidates(&ds, "narwhal", 10, Some(&filter)).await.unwrap();

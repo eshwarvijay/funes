@@ -81,8 +81,10 @@ own. The row is as stable as the agent format.
 | `--role` | — | restrict to one role, as the turns carry it (an agent's turns say `user \| assistant \| tool \| system`) |
 | `--harness` | — | restrict to one harness facet, as the turns carry it (`claude` also matches the older `claude_code`) |
 | `--repo` | — | restrict to turns whose checkout resolved to this `owner/name` |
+| `--author` | — | restrict to chunks pushed by an author matching this case-insensitive substring (requires a memory pushed with `funes 1.19.0+`) |
 | `--since` / `--until` | — | restrict to turns on or after / on or before a `YYYY-MM-DD` |
 | `--memory` | the bound memory, else local | the memory to read, as it stands (see below) |
+| `--current-repo` | off | read the remote mapped in `[repo_remotes]` for the current git checkout's `origin` |
 
 The MCP `recall` tool takes the same parameters and defaults. Each hit is a passage to read, so
 `k` is what a call costs in tokens and `candidates` is how far it looks. A pool larger than the
