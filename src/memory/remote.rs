@@ -74,6 +74,15 @@ fn repo_path(staged: &Path) -> String {
         .join("/")
 }
 
+/// Outcome of a [`first_publish_to`] commit on a previously empty remote.
+pub(crate) enum FirstPublished {
+    /// Initial dataset landed cleanly (or produced no files when `None`).
+    Committed(Option<String>),
+    /// Another writer initialized the empty remote concurrently; caller should refresh remote ids
+    /// and fall back to [`append_to`].
+    Conflict,
+}
+
 /// Outcome of an [`append`] commit.
 pub(crate) enum Appended {
     /// The data was committed; carries the new commit oid, the resulting unindexed-row backlog, and
@@ -175,9 +184,9 @@ pub(crate) fn same_model(ds: &Dataset, model: EmbeddingModel) -> Result<()> {
     Ok(())
 }
 
-/// Build the whole dataset locally (data + indexes) and upload it in one `create_commit` — unlike
-/// [`append`]/[`compact`], no head to guard against, since the dataset doesn't exist yet. `None` if
-/// the build produced no files.
+/// Build the whole dataset locally (data + indexes) and upload it in one `create_commit`, guarded
+/// by the current branch tip when present so two teammates initializing an empty repo concurrently
+/// report [`FirstPublished::Conflict`] instead of silently overwriting each other.
 #[allow(clippy::too_many_arguments)] // internal orchestration, one call site (`push`)
 pub(crate) async fn first_publish(
     repo: &HFRepository<RepoTypeDataset>,
@@ -188,7 +197,8 @@ pub(crate) async fn first_publish(
     message: String,
     extra_files: &BTreeMap<String, Bytes>,
     on_event: impl Fn(IndexBuildEvent),
-) -> Result<Option<String>> {
+) -> Result<FirstPublished> {
+    let parent = head_oid_opt(repo, rev).await?;
     let staging = tempfile::tempdir()?;
     // Empty prefix = dataset at the repo root; joining "" would leave a stray trailing separator.
     let db_dir = if prefix.is_empty() {
@@ -220,21 +230,18 @@ pub(crate) async fn first_publish(
         ops.push(CommitOperation::add_file(repo_path(rel), entry.path().to_path_buf()));
     }
     if ops.is_empty() {
-        return Ok(None);
+        return Ok(FirstPublished::Committed(None));
     }
     let (extra_ops, _extra_dir) = write_ops(extra_files)?;
     ops.extend(extra_ops);
 
-    let info = repo
-        .create_commit()
-        .operations(ops)
-        .commit_message(message)
-        .revision(rev.to_string())
-        .progress(upload_progress(0))
-        .send()
-        .await
-        .map_err(|e| anyhow::Error::new(e).context("create_commit failed"))?;
-    Ok(Some(info.commit_oid.unwrap_or_else(|| "?".to_string())))
+    match send_commit(repo, ops, parent, rev, message).await {
+        Ok(info) => Ok(FirstPublished::Committed(Some(
+            info.commit_oid.unwrap_or_else(|| "?".to_string()),
+        ))),
+        Err(e) if head_moved(&e) => Ok(FirstPublished::Conflict),
+        Err(e) => Err(anyhow::Error::new(e).context("create_commit failed")),
+    }
 }
 
 /// Compact the remote dataset's fragments, refresh its indexes, building any it lacks, and delete
@@ -694,7 +701,7 @@ pub(crate) async fn first_publish_to(
     message: String,
     extra_files: &BTreeMap<String, Bytes>,
     on_event: impl Fn(IndexBuildEvent),
-) -> Result<Option<String>> {
+) -> Result<FirstPublished> {
     match w {
         Writable::Hf(w) => {
             first_publish(
@@ -751,13 +758,24 @@ pub(crate) async fn compact_writable(
     }
 }
 
+/// Read the commit at the tip of branch `rev` when the branch exists (`None` if the repo has not
+/// created `rev` yet; transport/API errors propagate).
+async fn head_oid_opt(repo: &HFRepository<RepoTypeDataset>, rev: &str) -> Result<Option<String>> {
+    match repo.list_refs().send().await {
+        Ok(refs) => Ok(refs
+            .branches
+            .iter()
+            .find(|b| b.name == rev)
+            .map(|b| b.target_commit.clone())),
+        Err(HFError::EntryNotFound { .. }) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e).context("listing remote refs")),
+    }
+}
+
 /// Read the commit at the tip of branch `rev` — the parent-commit guard for the next commit.
 async fn head_oid(repo: &HFRepository<RepoTypeDataset>, rev: &str) -> Result<String> {
-    let refs = repo.list_refs().send().await.context("listing remote refs")?;
-    refs.branches
-        .iter()
-        .find(|b| b.name == rev)
-        .map(|b| b.target_commit.clone())
+    head_oid_opt(repo, rev)
+        .await?
         .context("target branch not found on the remote")
 }
 

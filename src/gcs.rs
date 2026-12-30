@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use crate::config::GcsConfig;
 
-/// How long a fail-fast GCS bucket probe waits before classifying the remote as offline.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default duration a fail-fast GCS bucket probe waits before classifying the remote as offline.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result of probing a GCS bucket/prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,7 +181,10 @@ pub fn storage_options(cfg: &GcsConfig) -> HashMap<String, String> {
 
 /// Pure core of [`storage_options`], injectable for unit tests.
 fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -> HashMap<String, String> {
-    let mut opts = HashMap::new();
+    let mut opts = HashMap::from([
+        ("connect_timeout".to_string(), "5s".to_string()),
+        ("timeout".to_string(), "30s".to_string()),
+    ]);
 
     if let Some(sa) = cfg
         .service_account_path
@@ -257,9 +260,14 @@ fn storage_options_from(cfg: &GcsConfig, env: impl Fn(&str) -> Option<String>) -
     opts
 }
 
-/// Fail-fast probe of a GCS bucket/prefix. Checks that the bucket exists and is listable with the
-/// active GCP credentials without opening a Lance dataset.
+/// Fail-fast probe of a GCS bucket/prefix using [`DEFAULT_PROBE_TIMEOUT`].
 pub async fn probe(uri: &str, cfg: &GcsConfig) -> ProbeStatus {
+    probe_with_timeout(uri, cfg, DEFAULT_PROBE_TIMEOUT).await
+}
+
+/// Fail-fast probe of a GCS bucket/prefix with a caller-specified `timeout`. Checks that the
+/// bucket exists and is listable with the active GCP credentials without opening a Lance dataset.
+pub async fn probe_with_timeout(uri: &str, cfg: &GcsConfig, timeout: Duration) -> ProbeStatus {
     let Ok((bucket, prefix)) = parse_gcs(uri) else {
         return ProbeStatus::Ok;
     };
@@ -310,7 +318,7 @@ pub async fn probe(uri: &str, cfg: &GcsConfig) -> ProbeStatus {
     };
 
     let list_prefix = (!prefix.is_empty()).then(|| OPath::from(prefix.as_str()));
-    match tokio::time::timeout(PROBE_TIMEOUT, store.list_with_delimiter(list_prefix.as_ref())).await {
+    match tokio::time::timeout(timeout, store.list_with_delimiter(list_prefix.as_ref())).await {
         Err(_elapsed) => ProbeStatus::Offline,
         Ok(Ok(_)) => ProbeStatus::Ok,
         Ok(Err(e)) => classify_store_error(&e),
@@ -403,6 +411,17 @@ pub fn is_auth_error(err: &anyhow::Error) -> bool {
             }
         }
         classify_error_text(&cause.to_string()) == ProbeStatus::Unauthorized
+    })
+}
+
+/// Whether `err` is a transient GCS transport/timeout/5xx failure (e.g. during Workload Identity
+/// exchange or manifest open when `probe` was skipped).
+pub fn is_offline_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(os) = cause.downcast_ref::<OSError>() {
+            return classify_store_error(os) == ProbeStatus::Offline;
+        }
+        classify_error_text(&cause.to_string()) == ProbeStatus::Offline
     })
 }
 
@@ -542,6 +561,8 @@ mod tests {
             cache: None,
         };
         let opts = storage_options_from(&cfg, |_| None);
+        assert_eq!(opts.get("connect_timeout").map(String::as_str), Some("5s"));
+        assert_eq!(opts.get("timeout").map(String::as_str), Some("30s"));
         assert_eq!(
             opts.get("google_service_account").map(String::as_str),
             Some("/keys/sa.json")

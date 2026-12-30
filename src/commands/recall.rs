@@ -1949,30 +1949,144 @@ pub async fn host_status(bound: Option<&str>, note: Option<&str>) -> Result<Stri
     if let Some(note) = note {
         let _ = writeln!(out, "\n{note}");
     }
-    let Some(spec) = bound else {
-        return Ok(out);
-    };
-    let memory = Memory::parse(spec);
-    let _ = writeln!(out, "\nmemory: {} (bound)", memory.label());
-    let ds = match open_for_read(&memory).await {
-        Ok(ReadOutcome::Ready(ds)) => ds,
-        Ok(ReadOutcome::Offline) => {
-            out.push_str("unreachable\n");
-            return Ok(out);
+    if let Some(spec) = bound {
+        let memory = Memory::parse(spec);
+        let _ = writeln!(out, "\nmemory: {} (bound)", memory.label());
+        match open_for_read(&memory).await {
+            Ok(ReadOutcome::Ready(ds)) => {
+                let rows = dataset::count_rows(&ds, None).await?;
+                let _ = writeln!(out, "chunks: {rows}");
+                out.push_str(&languages_line(&ds, rows));
+                out.push_str(&other_memory_lines(&ds, Utc::now()).await);
+                if let Memory::Remote { uri } = &memory {
+                    if let Some(local) = Memory::local().dataset().await? {
+                        out.push_str(&push_coverage_lines(&local, &memory, uri).await);
+                    }
+                }
+            }
+            Ok(ReadOutcome::Offline) => {
+                out.push_str("unreachable\n");
+            }
+            Ok(ReadOutcome::NoIndex) => {}
+            Err(e) => {
+                let _ = writeln!(out, "{e:#}");
+            }
         }
-        Ok(ReadOutcome::NoIndex) => return Ok(out),
-        Err(e) => {
-            let _ = writeln!(out, "{e:#}");
-            return Ok(out);
+    }
+    out.push_str(&repo_remotes_and_auto_sync_lines().await?);
+    Ok(out)
+}
+
+async fn repo_remotes_and_auto_sync_lines() -> Result<String> {
+    let mut out = String::new();
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    if !cfg.repo_remotes.is_empty() {
+        let _ = writeln!(out, "\nrepo remotes:");
+        let local_ds = Memory::local().dataset().await.ok().flatten();
+        for repo in cfg.repo_remotes.keys() {
+            let Some(uri) = cfg.resolve_repo_remote(repo) else {
+                continue;
+            };
+            match &local_ds {
+                None => {
+                    let _ = writeln!(out, "  {repo} -> {uri} (no local index yet)");
+                }
+                Some(local) => match push::local_push_coverage_for(local, &uri, Some(repo)).await {
+                    None => {
+                        let _ = writeln!(
+                            out,
+                            "  {repo} -> {uri} (local push coverage: unknown — run `funes push --repo {repo}` once)"
+                        );
+                    }
+                    Some(cov) if cov.pending == 0 => {
+                        let plural = if cov.total == 1 { "" } else { "s" };
+                        let _ = writeln!(
+                            out,
+                            "  {repo} -> {uri} (local push: up to date, {} session{plural})",
+                            cov.total
+                        );
+                    }
+                    Some(cov) => {
+                        let plural = if cov.total == 1 { "" } else { "s" };
+                        let _ = writeln!(
+                            out,
+                            "  {repo} -> {uri} (local push: {} of {} session{plural} pending)",
+                            cov.pending, cov.total
+                        );
+                        if let Some(held) = &cov.held {
+                            let _ = writeln!(
+                                out,
+                                "    {} pending row(s) hold secrets ({}) — run `funes scrub` first",
+                                held.rows, held.summary
+                            );
+                        }
+                    }
+                },
+            }
         }
-    };
-    let rows = dataset::count_rows(&ds, None).await?;
-    let _ = writeln!(out, "chunks: {rows}");
-    out.push_str(&languages_line(&ds, rows));
-    out.push_str(&other_memory_lines(&ds, Utc::now()).await);
-    if let Memory::Remote { uri } = &memory {
-        if let Some(local) = Memory::local().dataset().await? {
-            out.push_str(&push_coverage_lines(&local, &memory, uri).await);
+    }
+
+    let auto_dir = crate::home::auto_sync_dir();
+    if let Ok(entries) = std::fs::read_dir(&auto_dir) {
+        let mut records: Vec<(String, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 64 * 1024 {
+                continue;
+            }
+            let Ok(Some(text)) = crate::memory::receipt::read_regular_string_no_follow(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let clean_token = |raw: &str| -> String {
+                raw.chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            };
+            let Some(repo) = val
+                .get("repo_id")
+                .or_else(|| val.get("repo"))
+                .and_then(|v| v.as_str())
+                .map(clean_token)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let status = val
+                .get("last_status")
+                .and_then(|v| v.as_str())
+                .map(clean_token)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let detail = match val
+                .get("last_push_ts")
+                .or_else(|| val.get("last_ok_at"))
+                .and_then(|v| v.as_str())
+                .map(clean_token)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ok_at) => format!("{status} (last push {ok_at})"),
+                None => status,
+            };
+            records.push((repo.to_string(), detail));
+        }
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+        if !records.is_empty() {
+            let _ = writeln!(out, "\nauto-sync:");
+            for (repo, detail) in records {
+                let _ = writeln!(out, "  {repo}: {detail}");
+            }
         }
     }
     Ok(out)

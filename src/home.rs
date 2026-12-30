@@ -44,6 +44,21 @@ pub fn pushed_dir() -> PathBuf {
     dir().join("pushed")
 }
 
+/// Chunk ids held back by the pre-publish secret gate per remote memory, cleared on `funes scrub`.
+pub fn pushed_held_dir() -> PathBuf {
+    pushed_dir().join(".held")
+}
+
+/// Bounded-TTL `(remote_version, row_count)` stamps confirming a remote still matches its receipt.
+pub fn pushed_verified_dir() -> PathBuf {
+    pushed_dir().join(".verified")
+}
+
+/// Background auto-sync state, single-flight locks, and rotated logs.
+pub fn auto_sync_dir() -> PathBuf {
+    dir().join("auto-sync")
+}
+
 /// The memory this host is bound to, as typed; absent when the host is local.
 pub fn bound_file() -> PathBuf {
     dir().join("bound")

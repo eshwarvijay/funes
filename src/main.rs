@@ -278,6 +278,22 @@ enum Cmd {
         /// Allow publishing to a repository-scoped remote even when no author identity is configured.
         #[arg(long)]
         allow_anonymous: bool,
+        /// Short-circuit locally via push receipt + `.held` quarantine before touching the network,
+        /// auto-confirm initial publishes to trusted `[repo_remotes]`, and fail closed on unexplained
+        /// disjoint remotes.
+        #[arg(long)]
+        if_ahead: bool,
+        /// Inspect local ahead/held chunk counts and remote connection status without writing or
+        /// uploading anything.
+        #[arg(long, conflicts_with = "compact")]
+        check: bool,
+        /// Override the remote reachability probe timeout in milliseconds (`100..=60000`).
+        #[arg(
+            long,
+            value_name = "MS",
+            value_parser = clap::value_parser!(u64).range(100..=60_000)
+        )]
+        probe_timeout_ms: Option<u64>,
     },
     /// Compact a memory: merge its small fragments, add its unindexed rows to the search indexes, and
     /// delete its old versions.
@@ -699,6 +715,9 @@ async fn run() -> Result<()> {
             all_repos,
             sessions,
             allow_anonymous,
+            if_ahead,
+            check,
+            probe_timeout_ms,
         } => {
             let pushed = push::run_scoped(
                 memory.as_deref(),
@@ -710,6 +729,9 @@ async fn run() -> Result<()> {
                     all_repos,
                     sessions,
                     allow_anonymous,
+                    if_ahead,
+                    check,
+                    probe_timeout_ms,
                 },
             )
             .await?;
@@ -1001,6 +1023,35 @@ mod tests {
                 action: super::ConfigAction::SetAuthor { ref author }
             } if author == "alice@example.com"
         ));
+        let cli = Cli::try_parse_from([
+            "funes",
+            "push",
+            "--current-repo",
+            "--if-ahead",
+            "--probe-timeout-ms",
+            "2500",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Push {
+                current_repo: true,
+                if_ahead: true,
+                check: false,
+                probe_timeout_ms: Some(2500),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["funes", "push", "--current-repo", "--check"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Push {
+                current_repo: true,
+                check: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["funes", "push", "--check", "--compact"]).is_err());
         assert!(Cli::try_parse_from(["funes", "config", "get-author"]).is_ok());
         assert!(Cli::try_parse_from(["funes", "config", "clear-author"]).is_ok());
     }

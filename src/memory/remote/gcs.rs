@@ -26,7 +26,7 @@ use crate::home;
 use crate::inference::EmbeddingModel;
 use crate::memory::dataset::{self, IndexBuildEvent};
 use crate::memory::fetch_store::{FetchStore, FileFetcher};
-use crate::memory::remote::{same_model, Appended, Compacted};
+use crate::memory::remote::{same_model, Appended, Compacted, FirstPublished};
 
 /// Grace window before deleting superseded versions during remote GCS compaction, so concurrent
 /// readers on teammates' machines are not cut off mid-recall.
@@ -185,7 +185,7 @@ pub(crate) async fn first_publish(
     batches: Vec<RecordBatch>,
     model: EmbeddingModel,
     on_event: impl Fn(IndexBuildEvent),
-) -> Result<Option<String>> {
+) -> Result<FirstPublished> {
     first_publish_at(&w.dataset_uri, w.opts.clone(), batches, model, on_event).await
 }
 
@@ -195,7 +195,7 @@ async fn first_publish_at(
     batches: Vec<RecordBatch>,
     model: EmbeddingModel,
     on_event: impl Fn(IndexBuildEvent),
-) -> Result<Option<String>> {
+) -> Result<FirstPublished> {
     let schema = dataset::schema(model);
     let batches = dataset::restamped(&schema, batches)?;
     let mut languages = dataset::Languages::default();
@@ -204,9 +204,13 @@ async fn first_publish_at(
     }
     let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
     let params = write_params(opts.clone(), WriteMode::Create);
-    let mut ds = Dataset::write(reader, dataset_uri, Some(params))
-        .await
-        .context("writing initial dataset to GCS")?;
+    let mut ds = match Dataset::write(reader, dataset_uri, Some(params)).await {
+        Ok(ds) => ds,
+        Err(e) if is_lance_conflict(&e) || matches!(e, LanceError::DatasetAlreadyExists { .. }) => {
+            return Ok(FirstPublished::Conflict);
+        }
+        Err(e) => return Err(anyhow!(e).context("writing initial dataset to GCS")),
+    };
     // Best-effort language stamp and index build; if interrupted or conflicted mid-way, surface an
     // actionable `funes compact` recovery hint rather than leaving teammates guessing.
     let _ = dataset::stamp_languages(&mut ds, &languages).await;
@@ -216,13 +220,13 @@ async fn first_publish_at(
             dataset::build_indexes(&mut fresh, &on_event).await.with_context(|| {
                 "building initial search indexes on GCS failed after conflict — run `funes compact <memory>` to finish indexing"
             })?;
-            return Ok(Some(format!("v{}", fresh.version().version)));
+            return Ok(FirstPublished::Committed(Some(format!("v{}", fresh.version().version))));
         }
         return Err(e.context(
             "initial data landed on GCS, but building search indexes failed — run `funes compact <memory>` to build them",
         ));
     }
-    Ok(Some(format!("v{}", ds.version().version)))
+    Ok(FirstPublished::Committed(Some(format!("v{}", ds.version().version))))
 }
 
 /// Append `batches` to the GCS Lance dataset using GCS native atomic conditional puts.
@@ -461,10 +465,12 @@ mod tests {
         let model = EmbeddingModel::BgeSmallEn;
 
         let b1 = batch_of(&[sample_turn("s1", 0, "we chose gcs for team sync")], model);
-        let v1 = first_publish_at(uri, HashMap::new(), vec![b1], model, |_| {})
+        let FirstPublished::Committed(Some(v1)) = first_publish_at(uri, HashMap::new(), vec![b1], model, |_| {})
             .await
             .unwrap()
-            .expect("first publish version");
+        else {
+            panic!("expected first publish version");
+        };
         assert!(v1.starts_with('v'), "{v1}");
 
         let b2 = batch_of(&[sample_turn("s2", 0, "second teammate session appended")], model);
@@ -503,10 +509,12 @@ mod tests {
         let uri = "shared-memory://gcs-empty-first-publish/chunks.lance";
         let model = EmbeddingModel::MultilingualE5Small;
 
-        let v1 = first_publish_at(uri, HashMap::new(), vec![], model, |_| {})
+        let FirstPublished::Committed(Some(v1)) = first_publish_at(uri, HashMap::new(), vec![], model, |_| {})
             .await
             .unwrap()
-            .expect("model-only first publish version");
+        else {
+            panic!("expected model-only first publish version");
+        };
         assert!(v1.starts_with('v'), "{v1}");
 
         let ds = dataset::open(uri, HashMap::new()).await.unwrap();

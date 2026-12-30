@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "funes"
-version = "1.19.0+dev"
+version = "1.20.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -2724,6 +2724,7 @@ dependencies = [
  "objc2-metal-performance-shaders-graph",
  "object_store 0.14.2",
  "ratatui",
+ "reqwest 0.13.4",
  "rmcp",
  "safetensors",
  "serde",

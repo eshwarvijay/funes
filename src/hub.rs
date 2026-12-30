@@ -11,7 +11,11 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+use std::time::Duration;
 use uuid::Uuid;
+
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USER_AGENT_ORIGIN_ENV: &str = "HF_HUB_USER_AGENT_ORIGIN";
 const FUNES_USER_AGENT_ORIGIN: &str = concat!("funes/", env!("CARGO_PKG_VERSION"));
@@ -194,11 +198,23 @@ pub(crate) fn is_read_only(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Build an hf-hub client — the one place the crate does. `retries` is false for the fail-fast
-/// reachability/status probes, where hf-hub's default backoff would drag a single offline check out
-/// for seconds, and for push, as [`compact`](crate::memory::remote::compact) requires.
+/// Build an hf-hub client — the one place the crate does — with explicit 5s connect and 30s
+/// request timeouts so half-open sockets across sleep/wake never hang a background push lock.
+/// `retries` is false for the fail-fast reachability/status probes, where hf-hub's default backoff
+/// would drag a single offline check out for seconds, and for push, as
+/// [`compact`](crate::memory::remote::compact) requires.
 pub(crate) fn client(token: Option<&str>, retries: bool) -> Result<HFClient> {
-    let mut builder = HFClient::builder();
+    let ua = match std::env::var(USER_AGENT_ORIGIN_ENV).ok().filter(|s| !s.is_empty()) {
+        Some(origin) => format!("hf-hub/1.0.0; {origin}"),
+        None => format!("hf-hub/1.0.0; {FUNES_USER_AGENT_ORIGIN}"),
+    };
+    let http = reqwest::Client::builder()
+        .user_agent(ua)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .timeout(HTTP_REQUEST_TIMEOUT)
+        .build()
+        .context("building HTTP client for Hugging Face")?;
+    let mut builder = HFClient::builder().client(http);
     if !retries {
         builder = builder.retry_max_attempts(0);
     }

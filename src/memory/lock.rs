@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::home;
+use crate::{config, home};
 
 /// An exclusive advisory lock on a local memory, released on drop (and on process death).
 #[derive(Debug)]
@@ -30,31 +30,28 @@ impl Drop for FileLock {
     }
 }
 
-/// Take an exclusive advisory lock on `path`, creating the file and its directory if needed. `None`
-/// if another holder has it — including this process, which `flock` treats no differently. Never
-/// blocks; released when the returned handle drops, and on process death.
-pub(crate) fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
+/// Open a regular lock file at `path` without following symlinks or blocking on FIFOs, creating
+/// its parent directory (`0700` when newly created or inside `$FUNES_HOME`) and the file (`0600`)
+/// if needed. Refuses symlinks and non-regular files (FIFOs, sockets, directories, devices).
+fn open_regular_lock_file_no_follow(path: &Path) -> Result<File> {
     if let Some(dir) = path.parent() {
+        let existed = dir.exists();
+        let home_root = home::dir();
+        let home_existed = home_root.exists();
+        let pushed_root = home::pushed_dir();
+        let pushed_existed = pushed_root.exists();
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let f = File::options()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .with_context(|| format!("opening the lock at {}", path.display()))?;
-    match f.try_lock() {
-        Ok(()) => Ok(Some(FileLock(f))),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
-    }
-}
-
-/// Take an exclusive advisory lock on `path` without following symlinks or blocking on FIFOs.
-/// Refuses symlinks and non-regular files (FIFOs, sockets, directories, devices).
-pub(crate) fn try_lock_regular_file_no_follow(path: &Path) -> Result<Option<FileLock>> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if dir.starts_with(&home_root) {
+            if !home_existed {
+                config::set_private_dir_perms(&home_root);
+            }
+            if dir.starts_with(&pushed_root) && !pushed_existed {
+                config::set_private_dir_perms(&pushed_root);
+            }
+            config::set_private_dir_perms(dir);
+        } else if !existed {
+            config::set_private_dir_perms(dir);
+        }
     }
     #[cfg(unix)]
     let f = {
@@ -63,6 +60,7 @@ pub(crate) fn try_lock_regular_file_no_follow(path: &Path) -> Result<Option<File
             .create(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
         {
@@ -100,11 +98,38 @@ pub(crate) fn try_lock_regular_file_no_follow(path: &Path) -> Result<Option<File
     if !meta.file_type().is_file() {
         anyhow::bail!("refusing non-regular lock file {}", path.display());
     }
+    Ok(f)
+}
+
+/// Take an exclusive advisory lock on `path`, creating the file and its directory if needed. `None`
+/// if another holder has it — including this process, which `flock` treats no differently. Never
+/// blocks; refuses symlinks and non-regular files; released when the returned handle drops, and on
+/// process death.
+pub(crate) fn try_lock_file(path: &Path) -> Result<Option<FileLock>> {
+    try_lock_regular_file_no_follow(path)
+}
+
+/// Take an exclusive advisory lock on `path` without following symlinks or blocking on FIFOs.
+/// Refuses symlinks and non-regular files (FIFOs, sockets, directories, devices).
+pub(crate) fn try_lock_regular_file_no_follow(path: &Path) -> Result<Option<FileLock>> {
+    let f = open_regular_lock_file_no_follow(path)?;
     match f.try_lock() {
-        Ok(()) => Ok(Some(FileLock(f))),
+        Ok(()) => {
+            config::set_private_file_perms(path);
+            Ok(Some(FileLock(f)))
+        }
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e).with_context(|| format!("locking {}", path.display())),
     }
+}
+
+/// Take an exclusive blocking advisory lock on `path` without following symlinks or blocking on
+/// FIFOs during open. Used for short-lived atomic file-update locks (such as push receipts).
+pub(crate) fn lock_regular_file_no_follow(path: &Path) -> Result<FileLock> {
+    let f = open_regular_lock_file_no_follow(path)?;
+    f.lock().with_context(|| format!("locking {}", path.display()))?;
+    config::set_private_file_perms(path);
+    Ok(FileLock(f))
 }
 
 /// The lock of the memory at `memory_dir`: inside it, but outside its Lance dataset, so version
@@ -195,5 +220,39 @@ mod tests {
         assert!(MemoryLock::acquire_in(&other_spelling).is_err());
         drop(held);
         assert!(MemoryLock::acquire_in(&other_spelling).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_fifo_locks_are_refused_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.lock");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join("sym.lock");
+        symlink(&target, &link).unwrap();
+        assert!(try_lock_regular_file_no_follow(&link).is_err());
+        assert!(lock_regular_file_no_follow(&link).is_err());
+
+        let fifo = dir.path().join("fifo.lock");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(try_lock_regular_file_no_follow(&fifo).is_err());
+        assert!(lock_regular_file_no_follow(&fifo).is_err());
+
+        let nested = dir.path().join("sub").join("good.lock");
+        let guard = try_lock_regular_file_no_follow(&nested).unwrap().unwrap();
+        let dir_mode = std::fs::metadata(nested.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        drop(guard);
     }
 }

@@ -21,14 +21,15 @@
 //! sessions named with `--sessions`. Rows awaiting embedding stay local until a later push.
 
 use super::compact;
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::inference::{self, embed_batched, EmbeddingModel};
 use crate::memory::card::{self, CardAction, CardCtx};
 use crate::memory::dataset::{self, RecordBatch};
 use crate::memory::lock;
 use crate::memory::receipt;
-use crate::memory::remote::{self, Appended, Compacted};
-use crate::memory::{Memory, MemoryState, RemoteBackend};
+use crate::memory::remote::{self, Appended, Compacted, FirstPublished};
+use crate::memory::{self, Memory, MemoryState, Reachability, RemoteBackend};
+use crate::repo_map::RepoMap;
 use crate::ui::prompt::confirm;
 use crate::{chunk, scan, ui};
 use anyhow::{anyhow, bail, Result};
@@ -37,6 +38,8 @@ use chrono::Utc;
 use lance::Dataset;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
+use std::time::Duration;
+use uuid::Uuid;
 
 /// Compact the remote once this many appended rows are sitting unindexed (answered by a
 /// brute-force scan until folded in). Bounds per-query cost, not push count, and is stateless —
@@ -66,10 +69,19 @@ fn push_coverage(by_session: &HashMap<String, Vec<String>>, pushed_ids: &HashSet
 }
 
 pub(crate) async fn local_push_coverage(local: &Dataset, memory_uri: &str) -> Option<PushCoverage> {
-    let pushed_ids = receipt::load(memory_uri)?;
     let repo_scope = Config::load().ok().and_then(|c| c.repo_for_remote(memory_uri));
-    let by_session = match repo_scope.as_deref() {
-        Some(r) => dataset::ids_by_session_for_repo(local, r).await.ok()?,
+    local_push_coverage_for(local, memory_uri, repo_scope.as_deref()).await
+}
+
+pub(crate) async fn local_push_coverage_for(
+    local: &Dataset,
+    memory_uri: &str,
+    repo_scope: Option<&str>,
+) -> Option<PushCoverage> {
+    let pushed_ids = receipt::load(memory_uri)?;
+    let repo_map = RepoMap::load().unwrap_or_default();
+    let by_session = match repo_scope {
+        Some(r) => dataset::ids_by_session_for_push_repo(local, r, &repo_map).await.ok()?,
         None => dataset::ids_by_session(local).await.ok()?,
     };
     let mut coverage = push_coverage(&by_session, &pushed_ids);
@@ -80,7 +92,16 @@ pub(crate) async fn local_push_coverage(local: &Dataset, memory_uri: &str) -> Op
             .filter(|id| !pushed_ids.contains(*id))
             .cloned()
             .collect();
-        coverage.held = held_among(local, &pending).await;
+        let quarantined = receipt::load_held(memory_uri).unwrap_or_default();
+        let known_held = pending.iter().filter(|id| quarantined.contains(*id)).count();
+        if known_held > 0 && known_held == pending.len() {
+            coverage.held = Some(Skipped {
+                rows: known_held,
+                summary: "secrets".to_string(),
+            });
+        } else {
+            coverage.held = held_among(local, &pending).await;
+        }
     }
     Some(coverage)
 }
@@ -101,6 +122,7 @@ async fn all_rows(local: &Dataset) -> Result<Vec<RecordBatch>> {
 }
 
 /// The ids of the local chunks that carry a vector — the only ones a push may publish.
+#[cfg(test)]
 async fn embedded_ids(local: &Dataset) -> Result<HashSet<String>> {
     dataset::ids(local, Some(dataset::EMBEDDED)).await
 }
@@ -170,6 +192,24 @@ pub struct PushScope {
     pub sessions: Vec<String>,
     /// Allow publishing to a repository-scoped remote even when no author identity is configured.
     pub allow_anonymous: bool,
+    /// Short-circuit locally via push receipt + `.held` quarantine before any network call;
+    /// auto-confirm initial publishes to trusted `[repo_remotes]` while refusing
+    /// [`Disjoint::Unexplained`].
+    pub if_ahead: bool,
+    /// Read-only inspection of local ahead/held chunks and remote reachability; writes nothing.
+    pub check: bool,
+    /// Optional reachability probe timeout override in milliseconds.
+    pub probe_timeout_ms: Option<u64>,
+}
+
+impl PushScope {
+    fn probe_timeout(&self) -> Duration {
+        match self.probe_timeout_ms {
+            Some(ms) => Duration::from_millis(ms),
+            None if self.if_ahead || self.check => memory::IF_AHEAD_PROBE_TIMEOUT,
+            None => memory::DEFAULT_PROBE_TIMEOUT,
+        }
+    }
 }
 
 /// How a push handles a target that holds none of the chunks it would publish.
@@ -178,6 +218,9 @@ pub enum Confirm {
     Yes,
     /// Ask before publishing. Called with the target label, the chunk count, and the [`Disjoint`] case.
     Ask(fn(&str, usize, Disjoint) -> bool),
+    /// `--if-ahead` confirmation rules: always refuses [`Disjoint::Unexplained`]; allows initial
+    /// publishes (`FirstPublish`, `NewHost`, `Repo`) when `yes` or `trusted_repo_remote` is true.
+    IfAhead { yes: bool, trusted_repo_remote: bool },
 }
 
 impl Confirm {
@@ -186,12 +229,36 @@ impl Confirm {
         match self {
             Confirm::Yes => true,
             Confirm::Ask(ask) => ask(label, chunks, why),
+            Confirm::IfAhead {
+                yes,
+                trusted_repo_remote,
+            } => match why {
+                Disjoint::Unexplained { .. } => {
+                    eprintln!("{}", disjoint_refusal(label, chunks, &why));
+                    false
+                }
+                Disjoint::FirstPublish | Disjoint::NewHost { .. } | Disjoint::Repo { .. } => {
+                    if yes || trusted_repo_remote {
+                        true
+                    } else {
+                        prompt_new_memory(label, chunks, why)
+                    }
+                }
+                Disjoint::Selection { .. } => {
+                    if yes {
+                        true
+                    } else {
+                        prompt_new_memory(label, chunks, why)
+                    }
+                }
+            },
         }
     }
 }
 
 /// Whether a push must be confirmed first, and why: there are rows to publish and the remote holds
-/// none of them.
+/// none of them. [`Disjoint::Unexplained`] (`known_host && remote_chunks > 0`) always precedes
+/// [`Disjoint::Repo`] so a wiped or mispointed remote is never masked by `--repo` / `--current-repo`.
 fn disjoint(
     publishable: usize,
     to_push: usize,
@@ -205,20 +272,21 @@ fn disjoint(
     }
     Some(if sessions > 0 {
         Disjoint::Selection { sessions }
+    } else if known_host && remote_chunks > 0 {
+        Disjoint::Unexplained { remote_chunks }
     } else if let Some(r) = repo {
         Disjoint::Repo { repo: r.to_string() }
     } else if remote_chunks == 0 {
         Disjoint::FirstPublish
-    } else if !known_host {
-        Disjoint::NewHost { remote_chunks }
     } else {
-        Disjoint::Unexplained { remote_chunks }
+        Disjoint::NewHost { remote_chunks }
     })
 }
 
 /// The chunk ids of exactly `sessions`, from a memory's rows grouped as `by_session`. Every named
 /// session must be in the memory: a mistyped id would otherwise publish a subset silently, and a
 /// publication is not a place to guess.
+#[cfg(test)]
 fn named_ids(by_session: &HashMap<String, Vec<String>>, sessions: &[String]) -> Result<HashSet<String>> {
     let unknown: Vec<&str> = sessions
         .iter()
@@ -235,8 +303,9 @@ fn named_ids(by_session: &HashMap<String, Vec<String>>, sessions: &[String]) -> 
 }
 
 /// `funes push`: publish to the memory `spec` names (or the remote mapped in `[repo_remotes]`
-/// when `spec` is omitted and `--repo` / `--current-repo` is set). Unless `yes`, a memory that
-/// holds none of the chunks to publish is confirmed at a terminal first, and refused off one.
+/// when `spec` is omitted and `--repo` / `--current-repo` is set). Unless `yes` (or `--if-ahead`
+/// on an initial publish to a trusted `[repo_remotes]` target), a memory that holds none of the
+/// chunks to publish is confirmed at a terminal first, and refused off one.
 pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope: PushScope) -> Result<Pushed> {
     let cfg = Config::load()?;
     if scope.current_repo {
@@ -257,8 +326,20 @@ pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope:
         crate::traces::repo::validate_repo(r)?;
     }
 
-    let resolved_spec = match spec.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
+    if scope.check {
+        return run_check_scoped(&cfg, spec, &scope).await;
+    }
+
+    let (resolved_spec, trusted_repo_remote) = match spec.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let parsed_label = Memory::parse(s).label();
+            let trusted = scope
+                .repo
+                .as_deref()
+                .and_then(|r| cfg.resolve_repo_remote(r))
+                .is_some_and(|u| u == parsed_label);
+            (s.to_string(), trusted)
+        }
         None => {
             let repo = scope.repo.as_deref().ok_or_else(|| {
                 anyhow!(
@@ -267,11 +348,35 @@ pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope:
                 )
             })?;
             let cwd = std::env::current_dir()?;
-            super::config::resolve_or_trust_repo_remote(&cfg, repo, &cwd)?
+            if scope.if_ahead {
+                // `--if-ahead` never prompts interactively on a terminal (T2/T3) and validates any
+                // checked-in `.funes.toml` in the active checkout before proceeding.
+                let cwd_str = cwd.to_string_lossy();
+                let same_checkout =
+                    crate::traces::repo::origin_of_cwd(&cwd_str).is_some_and(|orig| orig.eq_ignore_ascii_case(repo));
+                if same_checkout {
+                    let _ = config::discover_repo_config(&cwd)?;
+                }
+                let uri = cfg.resolve_repo_remote(repo).ok_or_else(|| {
+                    anyhow!(
+                        "repository {repo:?} has no trusted `[repo_remotes]` entry in ~/.funes/config.toml — \
+                         run `funes config trust-repo` or `funes config set-repo {repo} <uri>` first"
+                    )
+                })?;
+                (uri, true)
+            } else {
+                let uri = super::config::resolve_or_trust_repo_remote(&cfg, repo, &cwd)?;
+                (uri, true)
+            }
         }
     };
 
-    let confirm = if yes {
+    let confirm = if scope.if_ahead {
+        Confirm::IfAhead {
+            yes,
+            trusted_repo_remote,
+        }
+    } else if yes {
         Confirm::Yes
     } else {
         Confirm::Ask(prompt_new_memory)
@@ -285,6 +390,86 @@ pub async fn run_scoped(spec: Option<&str>, compact: bool, yes: bool, mut scope:
                 e
             }
         })
+}
+
+async fn run_check_scoped(cfg: &Config, spec: Option<&str>, scope: &PushScope) -> Result<Pushed> {
+    let repo_label = scope.repo.as_deref().unwrap_or("-");
+    let cwd = std::env::current_dir().ok();
+
+    let (target_uri, pre_conn): (Option<String>, Option<&'static str>) =
+        match spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => match Memory::parse(s) {
+                Memory::Remote { uri } => (Some(uri), None),
+                Memory::Local { .. } => {
+                    bail!(
+                        "push target must be a remote memory (`gs://…`, `hf://…`, `<org>/<repo>`, or a \
+                         configured `[remotes]` alias)"
+                    )
+                }
+            },
+            None => {
+                let repo = scope.repo.as_deref().ok_or_else(|| {
+                    anyhow!(
+                        "missing push target MEMORY — pass a remote URI/alias, or pass `--current-repo` / \
+                         `--repo <owner/name>`"
+                    )
+                })?;
+                let same_checkout = cwd
+                    .as_deref()
+                    .and_then(|d| crate::traces::repo::origin_of_cwd(&d.to_string_lossy()))
+                    .is_some_and(|orig| orig.eq_ignore_ascii_case(repo));
+                let repo_toml = if same_checkout {
+                    cwd.as_deref().map(config::discover_repo_config).transpose()?.flatten()
+                } else {
+                    None
+                };
+                match cfg.resolve_repo_remote(repo) {
+                    Some(uri) => (Some(uri), None),
+                    None if repo_toml.is_some() => (None, Some("untrusted")),
+                    None => (None, Some("unconfigured")),
+                }
+            }
+        };
+
+    let publishable = match Memory::local().state().await? {
+        MemoryState::Ready(local) => {
+            let repo_map = RepoMap::load().unwrap_or_default();
+            dataset::embedded_ids_for_scope(&local, scope.repo.as_deref(), &scope.sessions, &repo_map).await?
+        }
+        _ => HashSet::new(),
+    };
+
+    let (ahead, held, receipt_known, conn) = match (&target_uri, pre_conn) {
+        (None, Some(status)) => (publishable.len(), 0usize, false, status),
+        (Some(uri), _) => {
+            let pushed = receipt::load(uri);
+            let receipt_known = pushed.as_ref().is_some_and(|s| !s.is_empty());
+            let pushed_ids = pushed.unwrap_or_default();
+            let held_ids = receipt::load_held(uri).unwrap_or_default();
+            let ahead = publishable
+                .iter()
+                .filter(|id| !pushed_ids.contains(*id) && !held_ids.contains(*id))
+                .count();
+            let held = publishable
+                .iter()
+                .filter(|id| !pushed_ids.contains(*id) && held_ids.contains(*id))
+                .count();
+            let status = match memory::remote_reachability_with_timeout(uri, scope.probe_timeout()).await {
+                Reachability::Ok => "ok",
+                Reachability::Offline => "offline",
+                Reachability::Unauthorized => "unauthorized",
+                Reachability::Missing => "missing",
+            };
+            (ahead, held, receipt_known, status)
+        }
+        (None, None) => (publishable.len(), 0usize, false, "unconfigured"),
+    };
+
+    let target_display = target_uri.as_deref().unwrap_or("-");
+    Ok(format!(
+        "target: {target_display}\nrepo: {repo_label}\nahead_chunks: {ahead}\nheld_chunks: {held}\nreceipt_known: {receipt_known}\nconnection: {conn}\n"
+    )
+    .into())
 }
 
 /// Backward-compatible entry point for callers naming a memory and optional session ids.
@@ -430,7 +615,7 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
     }
 
     // A push's delta is only valid against the head it read, so a concurrent one republishes those rows.
-    let Some(_push_lock) = lock::try_lock_file(&receipt::push_lock_path(&uri))? else {
+    let Some(_push_lock) = lock::try_lock_regular_file_no_follow(&receipt::push_lock_path(&uri))? else {
         return Ok(format!(
             "{}: another push to this memory is in flight — skipped\n",
             target.label()
@@ -438,35 +623,151 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         .into());
     };
 
-    // 1. What the remote *is*, and what's on it — asked before any local build or scan, so an
-    // unreachable or missing remote fails fast. An unreadable dataset (a `check_compat` rejection
-    // included) is a hard error, never "empty": treating it as a first publish would commit a fresh
-    // dataset's files into a repo that already holds one.
-    let state = target.state().await.map_err(|e| {
-        e.context(format!(
-            "{} exists but can't be read — refusing to treat it as empty",
-            target.label()
-        ))
-    })?;
-    let remote = match state {
-        MemoryState::Offline => return Err(target.offline_error()),
-        MemoryState::Missing => return Err(target.missing_error()),
-        MemoryState::Unauthorized => return Err(target.unauthorized_error()),
-        MemoryState::Empty => None,
-        MemoryState::Ready(ds) => Some(ds),
-    };
-
-    // Only `Empty` can land here: a local path has no Hub states, and an unreadable memory is an
-    // `Err`. A host whose first index isn't built yet has nothing to publish — that is not a failure.
-    // A local memory with no rows still has a model, which a remote with no dataset takes, so the
-    // next host to bind it embeds with the same.
+    let probe_timeout = scope.probe_timeout();
     let cwd = std::env::current_dir().ok();
     let author = crate::config::resolve_author(&cfg, cwd.as_deref())?;
+    let repo_map = RepoMap::load().unwrap_or_default();
 
-    let local = match Memory::local().state().await? {
-        MemoryState::Ready(ds) => Some(ds),
-        MemoryState::Empty if remote.is_none() => Memory::local().dataset().await?,
-        _ => None,
+    // Fast pre-network local receipt + `.held` check (`--if-ahead`): opens local Lance once and
+    // exits in <35ms with 0 network calls and 0 TruffleHog spawns whenever all scoped embedded
+    // chunks are already accounted for within the 30-minute `.verified` TTL.
+    let mut preopened_local: Option<(Dataset, HashSet<String>)> = None;
+    let mut preopened_remote: Option<Option<Dataset>> = None;
+
+    if scope.if_ahead && !compact {
+        let local_ds = match Memory::local().state().await? {
+            MemoryState::Ready(ds) => ds,
+            _ => {
+                return Ok(format!(
+                    "{}: nothing indexed on this machine yet — nothing to publish\n",
+                    target.label()
+                )
+                .into());
+            }
+        };
+        enforce_unfiltered_repo_guard(
+            &cfg,
+            &local_ds,
+            &uri,
+            &target,
+            repo_filter,
+            sessions,
+            scope.all_repos,
+            &repo_map,
+        )
+        .await?;
+
+        let publishable = dataset::embedded_ids_for_scope(&local_ds, repo_filter, sessions, &repo_map).await?;
+        if publishable.is_empty() {
+            return Ok(format!("{}: already up to date (0 local chunks)\n", target.label()).into());
+        }
+
+        let pushed_ids = receipt::load(&uri).unwrap_or_default();
+        let held_ids = receipt::load_held(&uri).unwrap_or_default();
+        let unpushed: Vec<&String> = publishable.iter().filter(|id| !pushed_ids.contains(*id)).collect();
+        let unaccounted = unpushed.iter().filter(|id| !held_ids.contains(**id)).count();
+
+        if unaccounted == 0 {
+            if unpushed.len() == publishable.len() && !unpushed.is_empty() {
+                return Ok(Pushed {
+                    report: format!(
+                        "{}: nothing published — held back {} row(s) with secrets (quarantined); run `funes scrub`, then push again\n",
+                        target.label(),
+                        unpushed.len()
+                    ),
+                    blocked: true,
+                });
+            }
+            let prev_verified = receipt::load_verified(&uri);
+            if prev_verified.is_some_and(|v| v.is_fresh()) {
+                let held_note = if unpushed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "⚠ held back {} row(s) containing secrets (quarantined) — run `funes scrub` to redact them, then push again\n",
+                        unpushed.len()
+                    )
+                };
+                return Ok(format!("{}: already up to date (local receipt)\n{held_note}", target.label()).into());
+            }
+
+            // 30m TTL expired (or no `.verified` stamp yet): inspect remote manifest once (0 fragment scans).
+            let state = target.state_with_timeout(probe_timeout).await.map_err(|e| {
+                e.context(format!(
+                    "{} exists but can't be read — refusing to treat it as empty",
+                    target.label()
+                ))
+            })?;
+            match state {
+                MemoryState::Offline => return Err(target.offline_error()),
+                MemoryState::Missing => return Err(target.missing_error()),
+                MemoryState::Unauthorized => return Err(target.unauthorized_error()),
+                MemoryState::Empty => {
+                    // Remote was wiped to empty since our receipt was recorded: clear stale local
+                    // receipt/verified stamps and proceed to re-publish.
+                    receipt::clear(&uri)?;
+                    receipt::clear_verified(&uri)?;
+                    preopened_remote = Some(None);
+                }
+                MemoryState::Ready(remote_ds) => {
+                    same_model(&local_ds, &remote_ds, &target.label())?;
+                    let (ver, rows) = dataset::version_and_rows(&remote_ds).await?;
+                    let wiped_or_rolled_back = rows == 0
+                        || prev_verified.is_some_and(|prev| ver < prev.remote_version || rows < prev.row_count);
+                    if !wiped_or_rolled_back && prev_verified.is_some() {
+                        receipt::record_verified(&uri, ver, rows)?;
+                        let held_note = if unpushed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "⚠ held back {} row(s) containing secrets (quarantined) — run `funes scrub` to redact them, then push again\n",
+                                unpushed.len()
+                            )
+                        };
+                        return Ok(
+                            format!("{}: already up to date (verified v{ver})\n{held_note}", target.label()).into(),
+                        );
+                    }
+                    preopened_remote = Some(Some(remote_ds));
+                }
+            }
+        }
+        preopened_local = Some((local_ds, publishable));
+    }
+
+    // 1. What the remote *is*, and what's on it — asked before any local build or scan on regular
+    // runs so an unreachable or missing remote fails fast. An unreadable dataset (a `check_compat`
+    // rejection included) is a hard error, never "empty": treating it as a first publish would
+    // commit a fresh dataset's files into a repo that already holds one.
+    let remote = match preopened_remote {
+        Some(already) => already,
+        None => {
+            let state = target.state_with_timeout(probe_timeout).await.map_err(|e| {
+                e.context(format!(
+                    "{} exists but can't be read — refusing to treat it as empty",
+                    target.label()
+                ))
+            })?;
+            match state {
+                MemoryState::Offline => return Err(target.offline_error()),
+                MemoryState::Missing => return Err(target.missing_error()),
+                MemoryState::Unauthorized => return Err(target.unauthorized_error()),
+                MemoryState::Empty => None,
+                MemoryState::Ready(ds) => Some(ds),
+            }
+        }
+    };
+
+    let (local, precomputed_publishable) = match preopened_local {
+        Some((ds, pub_ids)) => (Some(ds), Some(pub_ids)),
+        None => {
+            let ds = match Memory::local().state().await? {
+                MemoryState::Ready(ds) => Some(ds),
+                MemoryState::Empty if remote.is_none() => Memory::local().dataset().await?,
+                _ => None,
+            };
+            (ds, None)
+        }
     };
     let Some(local) = local else {
         return Ok(format!(
@@ -479,55 +780,74 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         same_model(&local, ds, &target.label())?;
     }
 
-    // Second half of fail-closed cross-repo guard: when `[repo_remotes]` is configured on a
-    // multi-repo laptop, refuse an unfiltered push that would mix multiple repos into one remote.
-    if repo_filter.is_none() && sessions.is_empty() && !scope.all_repos && !cfg.repo_remotes.is_empty() {
-        let repos = dataset::distinct_repos(&local).await?;
-        if repos.len() > 1 {
-            bail!(
-                "refusing unfiltered push: local memory holds embedded sessions from {} repositories \
-                 and `[repo_remotes]` is configured — pass `--repo <owner/name>`, `--current-repo`, \
-                 `--sessions`, or `--all-repos`",
-                repos.len()
-            );
-        }
+    if precomputed_publishable.is_none() {
+        enforce_unfiltered_repo_guard(
+            &cfg,
+            &local,
+            &uri,
+            &target,
+            repo_filter,
+            sessions,
+            scope.all_repos,
+            &repo_map,
+        )
+        .await?;
     }
 
     eprintln!("comparing local and remote indexes…");
-    let remote_ids = match &remote {
-        Some(ds) => dataset::ids(ds, None).await?,
-        None => HashSet::new(),
+    let (remote_ids, remote_ver, remote_rows) = match &remote {
+        Some(ds) => {
+            let (ver, rows) = dataset::version_and_rows(ds).await?;
+            (dataset::ids(ds, None).await?, ver, rows)
+        }
+        None => (HashSet::new(), 0, 0),
     };
     let first_publish = remote.is_none();
 
-    // 2. The local side. Restrict by `--repo` and/or `--sessions` when specified; otherwise
-    // everything local is a candidate, and the remote's own ids decide what of it is new.
-    let mut candidates = if sessions.is_empty() {
-        dataset::ids(&local, None).await?
-    } else {
+    // 2. The local side: single-pass embedded IDs scoped to `--repo` (with authoritative-`origin`
+    // disambiguation on multi-remote rows) and/or `--sessions`.
+    if !sessions.is_empty() {
         eprintln!("publishing {} named session(s)", sessions.len());
-        named_ids(&dataset::ids_by_session(&local).await?, sessions)?
-    };
+    }
     if let Some(repo) = repo_filter {
         eprintln!("filtering local chunks to repository {repo}");
-        let repo_ids = dataset::ids_for_repo(&local, repo).await?;
-        candidates.retain(|id| repo_ids.contains(id));
     }
-    let publishable: HashSet<String> = candidates.intersection(&embedded_ids(&local).await?).cloned().collect();
+    let publishable = match precomputed_publishable {
+        Some(ids) => ids,
+        None => dataset::embedded_ids_for_scope(&local, repo_filter, sessions, &repo_map).await?,
+    };
     let to_push: HashSet<String> = publishable.difference(&remote_ids).cloned().collect();
 
-    // Read before the receipt write below, which can make this host look known.
-    let known_host = receipt::held_before(&uri);
+    // Read before any receipt write below. On repo-scoped pushes to a shared remote, `known_host`
+    // triggers `Unexplained` when either (a) the remote lost ALL previously recorded chunks from
+    // this host (`prev.is_disjoint(&remote_ids)`), OR (b) this host previously pushed chunks of
+    // this repository (`!publishable.is_disjoint(prev)`) that vanished from the remote.
+    let prev_receipt = receipt::load(&uri).filter(|s| !s.is_empty());
+    let known_host = prev_receipt.as_ref().is_some_and(|pushed| match repo_filter {
+        None => true,
+        Some(_) => pushed.is_disjoint(&remote_ids) || !publishable.is_disjoint(pushed),
+    });
 
-    // Bootstrap/refresh the local receipt from facts the push comparison has already established.
-    // This makes a no-op push enough to initialize status for a legacy remote, with no extra scan.
-    if remote.is_some() {
-        receipt::record(&uri, candidates.intersection(&remote_ids))?;
-    }
+    let sync_local_receipt_with_remote = || -> Result<()> {
+        if remote.is_some() {
+            let rolled_back = receipt::load_verified(&uri)
+                .is_some_and(|prev| remote_ver < prev.remote_version || remote_rows < prev.row_count);
+            if rolled_back {
+                if let Some(prev) = &prev_receipt {
+                    let surviving: Vec<&String> = prev.intersection(&remote_ids).collect();
+                    receipt::replace(&uri, surviving)?;
+                }
+            }
+            receipt::record(&uri, publishable.intersection(&remote_ids))?;
+        }
+        Ok(())
+    };
 
-    // Nothing to push => done (no token needed), unless this is a first publish, which still gives
-    // the remote its model, or a forced compaction of an existing remote, which is still work.
+    // Nothing to push => every publishable chunk is already on `remote_ids`, so `disjoint` cannot
+    // apply; refresh the local receipt + `.verified` stamp and finish (unless first publish or compact).
     if to_push.is_empty() && !first_publish && !compact {
+        sync_local_receipt_with_remote()?;
+        receipt::record_verified(&uri, remote_ver, remote_rows)?;
         return Ok(format!("{}: already up to date ({} chunks)\n", target.label(), remote_ids.len()).into());
     }
 
@@ -545,7 +865,9 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
     // before we prompt for one.
     let w = remote::writable(&uri)?;
 
-    // When required, ask for confirmation before publishing.
+    // Ask/check confirmation BEFORE mutating the local receipt so an aborted push (such as
+    // `Disjoint::Unexplained` on a rolled-back or repointed remote) never erases `known_host`
+    // before the next retry.
     if let Some(why) = disjoint(
         publishable.len(),
         to_push.len(),
@@ -558,6 +880,8 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
             bail!("push aborted");
         }
     }
+
+    sync_local_receipt_with_remote()?;
 
     // 3. Forced compaction with no new data: just compact the remote and stop.
     if to_push.is_empty() && !first_publish {
@@ -587,7 +911,15 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         let mut embedder = inference::embedder(model)?;
         embed_batched(embedder.as_mut(), texts, |_| {})
     })?;
-    let Gated { held, redacted, .. } = gated;
+    let Gated {
+        held,
+        held_ids,
+        redacted,
+        ..
+    } = gated;
+    if !held_ids.is_empty() {
+        receipt::record_held(&uri, &held_ids)?;
+    }
     let n_chunks: usize = batches.iter().map(|b| b.num_rows()).sum();
     if n_chunks == 0 && held.rows > 0 {
         // Everything was held back: nothing reached the Hub. Mark `blocked` so the CLI exits non-zero
@@ -620,6 +952,10 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         (None, String::new())
     };
 
+    let mut batches = batches;
+    let mut n_chunks = n_chunks;
+    let mut remote_row_base = remote_rows;
+    let mut remote_ver_base = remote_ver;
     let message = format!("funes push: +{n_chunks} chunks");
     // The dataset card rides the same commit as the data, on a first publish or an append.
     let extra: BTreeMap<String, Bytes> = card_body
@@ -627,33 +963,76 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         .unwrap_or_default();
 
     // 5. First publish: build/write the dataset (data + indexes) and publish it; the card rides
-    // along on HF Hub.
+    // along on HF Hub. If another teammate raced us onto the empty remote (`FirstPublished::Conflict`),
+    // refresh `remote_ids`, deduplicate, and fall right into step 6 (`append_to`).
     if first_publish {
         eprintln!("building the dataset to publish…");
-        let oid = remote::first_publish_to(&w, batches, model, message, &extra, ui::index_progress).await?;
-        let Some(oid) = oid else {
-            return Ok(format!("{}: nothing new to upload\n", target.label()).into());
-        };
-        receipt::record(&uri, &pushed_ids)?;
-        let pushed = match n_chunks {
-            0 => format!("created with {}, no chunks yet", model.id()),
-            n => format!("pushed {n} chunks"),
-        };
-        return Ok(format!(
-            "{}: {pushed} (commit {oid})\n{card_note}{}{}",
-            target.label(),
-            redacted.note(),
-            held.warning()
-        )
-        .into());
+        match remote::first_publish_to(&w, batches.clone(), model, message.clone(), &extra, ui::index_progress).await? {
+            FirstPublished::Committed(None) => {
+                return Ok(format!("{}: nothing new to upload\n", target.label()).into());
+            }
+            FirstPublished::Committed(Some(oid)) => {
+                receipt::record(&uri, &pushed_ids)?;
+                receipt::remove_held(&uri, &pushed_ids)?;
+                let ver = oid.strip_prefix('v').and_then(|s| s.parse().ok()).unwrap_or(1);
+                receipt::record_verified(&uri, ver, n_chunks as u64)?;
+                let pushed = match n_chunks {
+                    0 => format!("created with {}, no chunks yet", model.id()),
+                    n => format!("pushed {n} chunks"),
+                };
+                return Ok(format!(
+                    "{}: {pushed} (commit {oid})\n{card_note}{}{}",
+                    target.label(),
+                    redacted.note(),
+                    held.warning()
+                )
+                .into());
+            }
+            FirstPublished::Conflict => match target.state_with_timeout(probe_timeout).await {
+                Ok(MemoryState::Ready(fresh)) => {
+                    same_model(&local, &fresh, &target.label())?;
+                    let (ver, rows) = dataset::version_and_rows(&fresh).await?;
+                    let fresh_ids = dataset::ids(&fresh, None).await?;
+                    remote_ver_base = ver;
+                    remote_row_base = rows;
+                    batches = dataset::filter_out_ids(batches, &fresh_ids)?;
+                    n_chunks = batches.iter().map(|b| b.num_rows()).sum();
+                    if n_chunks == 0 {
+                        receipt::record(&uri, &pushed_ids)?;
+                        receipt::remove_held(&uri, &pushed_ids)?;
+                        receipt::record_verified(&uri, ver, remote_row_base)?;
+                        return Ok(format!(
+                            "{}: already up to date ({} chunks)\n{}{}",
+                            target.label(),
+                            fresh_ids.len(),
+                            redacted.note(),
+                            held.warning()
+                        )
+                        .into());
+                    }
+                }
+                Ok(_) => {
+                    bail!(
+                        "remote {} became unavailable while recovering from concurrent initial publish — re-run push",
+                        target.label()
+                    );
+                }
+                Err(e) => {
+                    return Err(e.context(format!(
+                        "refreshing {} after concurrent initial publish conflict",
+                        target.label()
+                    )));
+                }
+            },
+        }
     }
 
-    // 6. Append the data and commit it, retrying against a fresh head if a concurrent push moved it.
-    // On conflict, refresh remote ids and drop any rows another teammate already committed (such as
-    // identical deterministic audit chunks) so retries never create duplicate chunk ids.
+    // 6. Append the data and commit it, retrying against a fresh head with jittered backoff if a
+    // concurrent push moved it. On conflict, refresh remote ids and drop any rows another teammate
+    // already committed so retries never create duplicate chunk ids.
     let mut pending_batches = batches;
     let mut pending_chunks = n_chunks;
-    let mut pending_message = message;
+    let mut pending_message = format!("funes push: +{pending_chunks} chunks");
     eprintln!("uploading {pending_chunks} chunk(s) to {}…", target.label());
     let mut attempts = 0u32;
     let (oid, unindexed, text_indexed) = loop {
@@ -672,13 +1051,19 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
                         remote::MAX_COMMIT_RETRIES
                     );
                 }
-                match target.state().await {
+                tokio::time::sleep(conflict_backoff_delay(attempts)).await;
+                match target.state_with_timeout(probe_timeout).await {
                     Ok(MemoryState::Ready(fresh)) => {
+                        let (ver, rows) = dataset::version_and_rows(&fresh).await?;
                         let fresh_ids = dataset::ids(&fresh, None).await?;
+                        remote_ver_base = ver;
+                        remote_row_base = rows;
                         pending_batches = dataset::filter_out_ids(pending_batches, &fresh_ids)?;
                         pending_chunks = pending_batches.iter().map(|b| b.num_rows()).sum();
                         if pending_chunks == 0 {
                             receipt::record(&uri, &pushed_ids)?;
+                            receipt::remove_held(&uri, &pushed_ids)?;
+                            receipt::record_verified(&uri, ver, remote_row_base)?;
                             return Ok(format!(
                                 "{}: already up to date ({} chunks)\n{}{}",
                                 target.label(),
@@ -708,6 +1093,12 @@ pub async fn run_push_scoped(target: Memory, compact: bool, confirm: Confirm, sc
         }
     };
     receipt::record(&uri, &pushed_ids)?;
+    receipt::remove_held(&uri, &pushed_ids)?;
+    let committed_ver = oid
+        .strip_prefix('v')
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| remote_ver_base.saturating_add(1));
+    receipt::record_verified(&uri, committed_ver, remote_row_base + pending_chunks as u64)?;
     let mut out = format!("{}: pushed {pending_chunks} chunks (commit {oid})\n", target.label());
     out.push_str(&card_note);
 
@@ -789,6 +1180,57 @@ impl Redacted {
     }
 }
 
+/// Enforce cross-repository isolation before an unfiltered push when `[repo_remotes]` is
+/// configured (`T5`): refuses both multi-repo local memories (`repos.len() > 1`) AND single-repo
+/// local memories (`repos.len() == 1`) whose repository is mapped to a different remote in
+/// `[repo_remotes]`.
+#[allow(clippy::too_many_arguments)]
+async fn enforce_unfiltered_repo_guard(
+    cfg: &Config,
+    local: &Dataset,
+    uri: &str,
+    target: &Memory,
+    repo_filter: Option<&str>,
+    sessions: &[String],
+    all_repos: bool,
+    repo_map: &RepoMap,
+) -> Result<()> {
+    if repo_filter.is_some() || !sessions.is_empty() || all_repos || cfg.repo_remotes.is_empty() {
+        return Ok(());
+    }
+    let repos = dataset::distinct_repos_for_push(local, repo_map).await?;
+    if repos.len() > 1 {
+        bail!(
+            "refusing unfiltered push: local memory holds embedded sessions from {} repositories \
+             and `[repo_remotes]` is configured — pass `--repo <owner/name>`, `--current-repo`, \
+             `--sessions`, or `--all-repos`",
+            repos.len()
+        );
+    }
+    let canonical_target = config::canonicalize_remote(uri);
+    for r in &repos {
+        if let Some(mapped_uri) = cfg.resolve_repo_remote(r) {
+            if mapped_uri != canonical_target {
+                bail!(
+                    "refusing unfiltered push to {}: local memory holds embedded chunks for repository {r}, \
+                     which is mapped to {mapped_uri} in `[repo_remotes]` — pass `--repo <owner/name>`, \
+                     `--current-repo`, `--sessions`, or `--all-repos`",
+                    target.label()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Randomized exponential backoff in `100ms..=2000ms` between CAS conflict retries (`F7`).
+fn conflict_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let base_ms = (100u64 << shift).min(1600);
+    let jitter_ms = (Uuid::new_v4().as_u128() as u64) % 401;
+    Duration::from_millis((base_ms + jitter_ms).min(2000))
+}
+
 /// What the secret gate makes of the rows a push would upload.
 struct Gated {
     /// Per row, across the batches in order: its block held a secret, so the row is replaced or held
@@ -796,6 +1238,8 @@ struct Gated {
     dirty: Vec<bool>,
     /// The redacted blocks' pieces, each carrying the id of the row it replaces.
     replacements: Vec<chunk::Chunk>,
+    /// Exact chunk ids held back because their block could not be safely redacted in place.
+    held_ids: HashSet<String>,
     redacted: Redacted,
     held: Skipped,
 }
@@ -813,6 +1257,7 @@ fn gate(batches: &[RecordBatch]) -> Result<Gated> {
     let mut gated = Gated {
         dirty: Vec::new(),
         replacements: Vec::new(),
+        held_ids: HashSet::new(),
         redacted: Redacted::default(),
         held: Skipped::default(),
     };
@@ -849,6 +1294,7 @@ fn gate(batches: &[RecordBatch]) -> Result<Gated> {
             candidates.push((idxs, findings, r.text, pieces));
         } else {
             gated.held.rows += idxs.len();
+            gated.held_ids.extend(idxs.iter().map(|&i| chunks[i].id.clone()));
             held.extend(scan::detectors(findings));
         }
     }
@@ -864,6 +1310,7 @@ fn gate(batches: &[RecordBatch]) -> Result<Gated> {
                 redacted.extend(scan::detectors(findings));
             } else {
                 gated.held.rows += idxs.len();
+                gated.held_ids.extend(idxs.iter().map(|&i| chunks[i].id.clone()));
                 held.extend(scan::detectors(findings));
             }
         }
@@ -1006,12 +1453,40 @@ mod tests {
             disjoint(5, 5, 1, None, 0, false),
             Some(Disjoint::Selection { sessions: 1 })
         );
-        // Repo-filtered push: reports the repo selection cleanly.
+        // Repo-filtered push on a fresh host: reports the repo selection cleanly.
         assert_eq!(
-            disjoint(5, 5, 0, Some("acme/app"), 100, true),
+            disjoint(5, 5, 0, Some("acme/app"), 100, false),
             Some(Disjoint::Repo {
                 repo: "acme/app".to_string()
             })
+        );
+        // Repo-filtered push when `known_host && remote_chunks > 0`: `Unexplained` MUST win over
+        // `Repo` so a wiped or mispointed remote is never masked!
+        assert_eq!(
+            disjoint(5, 5, 0, Some("acme/app"), 100, true),
+            Some(Disjoint::Unexplained { remote_chunks: 100 })
+        );
+        assert!(
+            !Confirm::IfAhead {
+                yes: true,
+                trusted_repo_remote: true
+            }
+            .proceed("gs://b/m", 5, Disjoint::Unexplained { remote_chunks: 100 }),
+            "`--if-ahead` always fails closed on Unexplained even with --yes"
+        );
+        assert!(
+            Confirm::IfAhead {
+                yes: false,
+                trusted_repo_remote: true
+            }
+            .proceed(
+                "gs://b/m",
+                5,
+                Disjoint::Repo {
+                    repo: "acme/app".into()
+                }
+            ),
+            "`--if-ahead` auto-confirms initial publish to trusted [repo_remotes]"
         );
         // An empty remote: a first publish.
         assert_eq!(disjoint(5, 5, 0, None, 0, false), Some(Disjoint::FirstPublish));

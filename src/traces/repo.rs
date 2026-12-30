@@ -38,6 +38,55 @@ pub fn matches_repo(stored: &str, target: &str) -> bool {
     !target.is_empty() && stored.split_whitespace().any(|r| r.eq_ignore_ascii_case(target))
 }
 
+/// Authoritative repository match for outbound `push` selection and push coverage.
+///
+/// Single-token `stored` values (`"corp/app"`) match `target` directly (case-insensitively).
+/// Multi-token `stored` values (such as `"corp/private-fork oss/public-lib"` stamped by [`of_cwd`]
+/// on a fork checkout with both `origin` and `upstream`) ONLY match `target` when the checkout's
+/// authoritative `origin` — resolved from `cwd` via live [`origin_of_cwd`] or deleted-worktree
+/// [`crate::repo_map::RepoMap`] — equals `target`. Multi-token rows without a verifiable `origin`
+/// fail closed (`false`) so private fork sessions never leak onto an `upstream` remote.
+pub fn matches_push_repo(
+    stored: &str,
+    cwd: Option<&str>,
+    target: &str,
+    repo_map: &crate::repo_map::RepoMap,
+    origin_cache: &mut HashMap<String, Option<String>>,
+) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let mut tokens = stored.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if tokens.next().is_none() {
+        return first.eq_ignore_ascii_case(target);
+    }
+    if !matches_repo(stored, target) {
+        return false;
+    }
+    let Some(cwd_str) = cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let resolved_origin = if let Some(cached) = origin_cache.get(cwd_str) {
+        cached.clone()
+    } else {
+        let p = Path::new(cwd_str);
+        let orig = if p.is_dir() {
+            origin_of_cwd(cwd_str).filter(|r| validate_repo(r).is_ok())
+        } else if !p.exists() {
+            repo_map.resolve_deleted(cwd_str)
+        } else {
+            None
+        };
+        origin_cache.insert(cwd_str.to_string(), orig.clone());
+        orig
+    };
+    resolved_origin.is_some_and(|orig| orig.eq_ignore_ascii_case(target) && matches_repo(stored, &orig))
+}
+
 /// Strip Windows's `\\?\<Drive>:\…` verbatim disk prefix so canonicalized paths match normal
 /// drive-letter paths recorded in transcripts and `git rev-parse --show-toplevel`, while leaving
 /// `\\?\UNC\…`, `\\.\…`, and volume GUID paths untouched (so UNC/device checks reject them).
@@ -231,7 +280,9 @@ fn git_cmd(cwd: &str) -> Option<Command> {
     .env_remove("GIT_DIR")
     .env_remove("GIT_WORK_TREE")
     .env_remove("GIT_INDEX_FILE")
-    .env_remove("GIT_COMMON_DIR");
+    .env_remove("GIT_COMMON_DIR")
+    .env_remove("GIT_CONFIG_PARAMETERS")
+    .env_remove("GIT_CONFIG_COUNT");
     Some(cmd)
 }
 

@@ -342,9 +342,22 @@ fn drains(key: &str, level: Tier, include_thinking: bool) -> bool {
         && spool::is_spool(Path::new(key))
 }
 
+/// Restore a claimed spool file at `path` without clobbering any newer replacement that arrived
+/// while `claimed` was inspected, then remove `claimed`.
+fn restore_claimed_spool(claimed: &Path, path: &Path, key: &str) -> Result<()> {
+    match std::fs::hard_link(claimed, path) {
+        Ok(()) => std::fs::remove_file(claimed).with_context(|| format!("cleaning {}", claimed.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(claimed).with_context(|| format!("removing superseded {}", claimed.display()))
+        }
+        Err(e) => Err(e).with_context(|| format!("returning {key} to the spool")),
+    }
+}
+
 /// Drop a drained spool file — the bytes `sig` stamps, and only those. A bundle may replace the
 /// file at any moment, so it is claimed first: renamed aside, atomically against the bundle's own
-/// rename over the name, then judged. A replacement that got in first is put back for the next run.
+/// rename over the name, then judged. A replacement that got in first is put back for the next run
+/// via a non-clobbering hard link so a newer turn file written meanwhile is never overwritten.
 fn drain(key: &str, sig: &str) -> Result<()> {
     let path = Path::new(key);
     let claimed = PathBuf::from(format!("{key}.draining{}", std::process::id()));
@@ -352,7 +365,7 @@ fn drain(key: &str, sig: &str) -> Result<()> {
     if source::file_sig(&claimed).as_deref() == Some(sig) {
         return std::fs::remove_file(&claimed).with_context(|| format!("removing {}", claimed.display()));
     }
-    std::fs::rename(&claimed, path).with_context(|| format!("returning {key} to the spool"))
+    restore_claimed_spool(&claimed, path, key)
 }
 
 /// Lightweight coverage snapshot written by indexing runs for `status` to read without walking
@@ -2376,6 +2389,19 @@ mod tests {
         drain(&key, &sig).unwrap();
         assert!(!path.exists(), "the bytes indexed are dropped");
         assert!(drain(&key, &sig).is_err(), "nothing left to claim");
+    }
+
+    #[test]
+    fn restore_claimed_spool_never_clobbers_newer_arrival() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.funes.jsonl");
+        let claimed = tmp.path().join("s.funes.jsonl.draining1");
+        std::fs::write(&claimed, "older-v2\n").unwrap();
+        std::fs::write(&path, "newest-v3\n").unwrap();
+
+        restore_claimed_spool(&claimed, &path, path.to_str().unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newest-v3\n");
+        assert!(!claimed.exists());
     }
 
     /// A pending spool file that is gone — its integration removed — is owed no more; a file of

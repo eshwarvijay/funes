@@ -6,6 +6,7 @@ use crate::home;
 use crate::inference::{self, embed_batched, Embedder};
 use crate::memory::dataset::{self, build_batch};
 use crate::memory::lock;
+use crate::memory::receipt;
 use crate::memory::Memory;
 use crate::{chunk, scan, ui};
 use anyhow::Result;
@@ -35,6 +36,7 @@ pub async fn run() -> Result<()> {
     let total = chunks.len();
     if total == 0 {
         sweep(&ds).await?;
+        receipt::clear_all_held()?;
         println!("memory is empty");
         return Ok(());
     }
@@ -82,6 +84,7 @@ pub async fn run() -> Result<()> {
     }
     if !remove.iter().any(|&r| r) {
         sweep(&ds).await?;
+        receipt::clear_all_held()?;
         println!("memory is already clean ({total} chunks)");
         return Ok(());
     }
@@ -129,6 +132,7 @@ pub async fn run() -> Result<()> {
     let mut ds = dataset::overwrite(&uri, out, model).await?;
     dataset::build_indexes(&mut ds, ui::index_progress).await?;
     sweep(&ds).await?;
+    receipt::clear_all_held()?;
 
     let mut msg = format!(
         "scrubbed {total} rows: redacted {} secret(s) in {redacted_blocks} block(s)",

@@ -193,8 +193,13 @@ impl Memory {
     ///
     /// [`Empty`]: MemoryState::Empty
     pub async fn state(&self) -> Result<MemoryState> {
+        self.state_with_timeout(DEFAULT_PROBE_TIMEOUT).await
+    }
+
+    /// [`Memory::state`], using `probe_timeout` for the initial remote reachability check.
+    pub async fn state_with_timeout(&self, probe_timeout: Duration) -> Result<MemoryState> {
         if let Memory::Remote { uri } = self {
-            match remote_reachability(uri).await {
+            match remote_reachability_with_timeout(uri, probe_timeout).await {
                 Reachability::Offline => return Ok(MemoryState::Offline),
                 Reachability::Missing => return Ok(MemoryState::Missing),
                 Reachability::Unauthorized => return Ok(MemoryState::Unauthorized),
@@ -209,6 +214,9 @@ impl Memory {
             // `PermissionDenied` there is a filesystem problem, not the remote refusing a read.
             Err(e) if self.remote_backend().is_some() && is_auth_error(&e, self.remote_backend()) => {
                 Ok(MemoryState::Unauthorized)
+            }
+            Err(e) if self.remote_backend() == Some(RemoteBackend::Gcs) && gcs::is_offline_error(&e) => {
+                Ok(MemoryState::Offline)
             }
             Err(e) if dataset_absent(&e) => Ok(MemoryState::Empty),
             Err(e) => Err(e),
@@ -334,8 +342,11 @@ fn is_auth_error(e: &anyhow::Error, backend: Option<RemoteBackend>) -> bool {
     })
 }
 
-/// How long the reachability probe waits before treating a remote as offline.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default duration the reachability probe waits before treating a remote as offline.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded probe duration used by `--if-ahead` and `--check` background/status checks.
+pub const IF_AHEAD_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// What a lightweight probe of a remote dataset **repo** found — repo-level only, so it costs no
 /// dataset open. [`Memory::state`] builds on it; `funes add`'s typo guard uses it on its own, where
@@ -351,12 +362,18 @@ pub enum Reachability {
     Unauthorized,
 }
 
-/// Probe the remote target at `uri` (a GCS bucket/prefix or an HF dataset repo). Only the bucket
-/// or repo is asked about: a refusal past it is the open's or commit's to report.
+/// Probe the remote target at `uri` using [`DEFAULT_PROBE_TIMEOUT`].
 pub async fn remote_reachability(uri: &str) -> Reachability {
+    remote_reachability_with_timeout(uri, DEFAULT_PROBE_TIMEOUT).await
+}
+
+/// Probe the remote target at `uri` (a GCS bucket/prefix or an HF dataset repo) with an explicit
+/// `probe_timeout`. Only the bucket or repo is asked about: a refusal past it is the open's or
+/// commit's to report.
+pub async fn remote_reachability_with_timeout(uri: &str, probe_timeout: Duration) -> Reachability {
     if gcs::is_gcs_uri(uri) {
         let cfg = config::Config::load().unwrap_or_default();
-        return match gcs::probe(uri, &cfg.gcs).await {
+        return match gcs::probe_with_timeout(uri, &cfg.gcs, probe_timeout).await {
             ProbeStatus::Ok => Reachability::Ok,
             ProbeStatus::Missing => Reachability::Missing,
             ProbeStatus::Unauthorized => Reachability::Unauthorized,
@@ -371,7 +388,7 @@ pub async fn remote_reachability(uri: &str) -> Reachability {
         Ok(c) => c.dataset(owner, name),
         Err(_) => return Reachability::Ok,
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, repo.info().send()).await {
+    match tokio::time::timeout(probe_timeout, repo.info().send()).await {
         Err(_elapsed) => Reachability::Offline,
         Ok(Ok(_)) => Reachability::Ok,
         Ok(Err(HFError::RepoNotFound { .. })) => Reachability::Missing,

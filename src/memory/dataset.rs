@@ -244,6 +244,13 @@ pub async fn count_rows(ds: &Dataset, filter: Option<&str>) -> Result<usize> {
     ds.count_rows(filter.map(str::to_string)).await.context("counting rows")
 }
 
+/// The dataset's current manifest version number and total row count.
+pub async fn version_and_rows(ds: &Dataset) -> Result<(u64, u64)> {
+    let ver = ds.version().version;
+    let rows = ds.count_rows(None).await.context("counting rows")? as u64;
+    Ok((ver, rows))
+}
+
 /// When the memory was last written, from its head version; `None` when the version records no
 /// time.
 pub fn last_write(ds: &Dataset) -> Option<DateTime<Utc>> {
@@ -513,7 +520,51 @@ pub async fn ids_by_session_for_repo(ds: &Dataset, repo: &str) -> Result<HashMap
     Ok(by_session)
 }
 
+/// Every row's `id` whose authoritative push repository matches `repo`, grouped by `session_id`.
+pub async fn ids_by_session_for_push_repo(
+    ds: &Dataset,
+    repo: &str,
+    repo_map: &crate::repo_map::RepoMap,
+) -> Result<HashMap<String, Vec<String>>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashMap::new());
+    }
+    let cols: &[&str] = if has_column(ds, "cwd") {
+        &["id", "session_id", "repo", "cwd"]
+    } else {
+        &["id", "session_id", "repo"]
+    };
+    let mut origin_cache: HashMap<String, Option<String>> = HashMap::new();
+    scan_fold(
+        ds,
+        cols,
+        None,
+        None,
+        HashMap::<String, Vec<String>>::new(),
+        |mut by_session, batch| {
+            let (ids, sessions, repos, cwds) = (
+                strs(&batch, "id"),
+                strs(&batch, "session_id"),
+                strs(&batch, "repo"),
+                strs(&batch, "cwd"),
+            );
+            for i in 0..batch.num_rows() {
+                if crate::traces::repo::matches_push_repo(repos.get(i), cwds.opt(i), repo, repo_map, &mut origin_cache)
+                {
+                    by_session
+                        .entry(sessions.get(i).to_string())
+                        .or_default()
+                        .push(ids.get(i).to_string());
+                }
+            }
+            by_session
+        },
+    )
+    .await
+}
+
 /// Every row's `id` in `session_id` whose `repo` column matches `repo`.
+#[allow(dead_code)]
 pub async fn ids_for_session_and_repo(ds: &Dataset, session_id: &str, repo: &str) -> Result<HashSet<String>> {
     if !has_column(ds, "repo") {
         return Ok(HashSet::new());
@@ -530,8 +581,129 @@ pub async fn ids_for_session_and_repo(ds: &Dataset, session_id: &str, repo: &str
     Ok(out)
 }
 
+/// Every row's `id` in `session_id` whose authoritative push repository matches `repo`.
+pub async fn ids_for_session_and_push_repo(
+    ds: &Dataset,
+    session_id: &str,
+    repo: &str,
+    repo_map: &crate::repo_map::RepoMap,
+) -> Result<HashSet<String>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashSet::new());
+    }
+    let cols: &[&str] = if has_column(ds, "cwd") {
+        &["id", "repo", "cwd"]
+    } else {
+        &["id", "repo"]
+    };
+    let mut origin_cache: HashMap<String, Option<String>> = HashMap::new();
+    scan_fold(
+        ds,
+        cols,
+        Some(&eq("session_id", session_id)),
+        None,
+        HashSet::new(),
+        |mut out, batch| {
+            let (ids, repos, cwds) = (strs(&batch, "id"), strs(&batch, "repo"), strs(&batch, "cwd"));
+            for i in 0..batch.num_rows() {
+                if crate::traces::repo::matches_push_repo(repos.get(i), cwds.opt(i), repo, repo_map, &mut origin_cache)
+                {
+                    out.insert(ids.get(i).to_string());
+                }
+            }
+            out
+        },
+    )
+    .await
+}
+
+/// Single-pass streaming scan of embedded chunk `id`s matching optional `repo` (with
+/// authoritative-`origin` disambiguation on multi-remote rows) and optional `sessions`.
+/// Verifies every explicitly named session exists in `ds` (embedded or unembedded).
+pub async fn embedded_ids_for_scope(
+    ds: &Dataset,
+    repo: Option<&str>,
+    sessions: &[String],
+    repo_map: &crate::repo_map::RepoMap,
+) -> Result<HashSet<String>> {
+    if repo.is_some() && !has_column(ds, "repo") {
+        anyhow::bail!("this memory has no `repo` column yet — re-index sessions to populate repo metadata");
+    }
+    let has_cwd = has_column(ds, "cwd");
+    let cols: Vec<&str> = match (repo.is_some(), !sessions.is_empty(), has_cwd) {
+        (false, false, _) => vec!["id"],
+        (false, true, _) => vec!["id", "session_id"],
+        (true, false, true) => vec!["id", "repo", "cwd"],
+        (true, false, false) => vec!["id", "repo"],
+        (true, true, true) => vec!["id", "session_id", "repo", "cwd"],
+        (true, true, false) => vec!["id", "session_id", "repo"],
+    };
+    let wanted_sessions: HashSet<&str> = sessions.iter().map(String::as_str).collect();
+    let mut origin_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut seen_sessions: HashSet<String> = HashSet::new();
+
+    let out = scan_fold(ds, &cols, Some(EMBEDDED), None, HashSet::new(), |mut acc, batch| {
+        let ids = strs(&batch, "id");
+        let sess_col = strs(&batch, "session_id");
+        let repo_col = strs(&batch, "repo");
+        let cwd_col = strs(&batch, "cwd");
+        for i in 0..batch.num_rows() {
+            if !wanted_sessions.is_empty() {
+                let s = sess_col.get(i);
+                if !wanted_sessions.contains(s) {
+                    continue;
+                }
+                seen_sessions.insert(s.to_string());
+            }
+            if let Some(target_repo) = repo {
+                if !crate::traces::repo::matches_push_repo(
+                    repo_col.get(i),
+                    cwd_col.opt(i),
+                    target_repo,
+                    repo_map,
+                    &mut origin_cache,
+                ) {
+                    continue;
+                }
+            }
+            acc.insert(ids.get(i).to_string());
+        }
+        acc
+    })
+    .await?;
+
+    if !sessions.is_empty() && seen_sessions.len() < wanted_sessions.len() {
+        let missing_candidates: Vec<&str> = sessions
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !seen_sessions.contains(*s))
+            .collect();
+        if !missing_candidates.is_empty() {
+            let present = distinct(
+                ds,
+                "session_id",
+                Some(&in_list("session_id", missing_candidates.iter().copied())),
+            )
+            .await?;
+            let unknown: Vec<&str> = missing_candidates
+                .into_iter()
+                .filter(|s| !present.contains(*s))
+                .collect();
+            if !unknown.is_empty() {
+                anyhow::bail!(
+                    "not in your local memory: {} — `funes sessions` lists what is",
+                    unknown.join(", ")
+                );
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// Distinct non-empty `owner/name` identities (lowercased) across embedded rows of `ds`.
 /// Used to detect multi-repo local memories before an unfiltered push.
+#[allow(dead_code)]
 pub async fn distinct_repos(ds: &Dataset) -> Result<HashSet<String>> {
     if !has_column(ds, "repo") {
         return Ok(HashSet::new());
@@ -547,6 +719,53 @@ pub async fn distinct_repos(ds: &Dataset) -> Result<HashSet<String>> {
         }
     }
     Ok(out)
+}
+
+/// Distinct non-empty `owner/name` identities (lowercased) across embedded rows of `ds` for
+/// unfiltered push isolation (`T5`). Resolves multi-remote rows via authoritative `origin` when
+/// verifiable, or includes every token on the row fail-closed when `origin` cannot be verified.
+pub async fn distinct_repos_for_push(ds: &Dataset, repo_map: &crate::repo_map::RepoMap) -> Result<HashSet<String>> {
+    if !has_column(ds, "repo") {
+        return Ok(HashSet::new());
+    }
+    let cols: &[&str] = if has_column(ds, "cwd") {
+        &["repo", "cwd"]
+    } else {
+        &["repo"]
+    };
+    let mut origin_cache: HashMap<String, Option<String>> = HashMap::new();
+    scan_fold(ds, cols, Some(EMBEDDED), None, HashSet::new(), |mut out, batch| {
+        let (repos, cwds) = (strs(&batch, "repo"), strs(&batch, "cwd"));
+        for i in 0..batch.num_rows() {
+            let stored = repos.get(i);
+            let tokens: Vec<&str> = stored.split_whitespace().collect();
+            match tokens.as_slice() {
+                [] => {}
+                [single] => {
+                    out.insert(single.to_ascii_lowercase());
+                }
+                many => {
+                    let mut matched_origin = None;
+                    for &tok in many {
+                        if crate::traces::repo::matches_push_repo(stored, cwds.opt(i), tok, repo_map, &mut origin_cache)
+                        {
+                            matched_origin = Some(tok.to_ascii_lowercase());
+                            break;
+                        }
+                    }
+                    if let Some(orig) = matched_origin {
+                        out.insert(orig);
+                    } else {
+                        for &tok in many {
+                            out.insert(tok.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
 }
 
 /// Drop any row from `batches` whose `id` is in `drop_ids`. Keeps empty batches out of the result.
